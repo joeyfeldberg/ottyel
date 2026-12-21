@@ -2,6 +2,7 @@ mod chrome;
 pub(crate) mod comparison;
 pub(crate) use state::ComparisonView;
 mod details;
+pub(crate) mod findings;
 pub(crate) mod format;
 pub(crate) mod geometry;
 mod metrics;
@@ -64,7 +65,7 @@ pub fn render(
     chrome::render_header(frame, header, snapshot, state, palette);
 
     match Tab::ALL[state.active_tab] {
-        Tab::Overview => overview::render(frame, body, snapshot, palette),
+        Tab::Overview => overview::render(frame, body, snapshot, &state.findings, palette),
         Tab::Traces => traces::render(
             frame,
             body,

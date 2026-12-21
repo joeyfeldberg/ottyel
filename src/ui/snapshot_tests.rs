@@ -259,7 +259,7 @@ pub(super) fn buffer_html(buffer: &Buffer) -> String {
     html
 }
 
-fn buffer_text(buffer: &Buffer) -> String {
+pub(super) fn buffer_text(buffer: &Buffer) -> String {
     let mut text = buffer
         .content
         .chunks(buffer.area.width as usize)

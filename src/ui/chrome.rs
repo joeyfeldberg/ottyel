@@ -330,6 +330,10 @@ pub(crate) fn footer_text(state: &UiState) -> String {
 
     let pinned = state.log_pinned_trace_id.is_some() || state.log_pinned_span_id.is_some();
     match Tab::ALL[state.active_tab] {
+        Tab::Overview if state.findings.current().is_some() => {
+            "overview: j/k finding | enter inspect spans | / search | t window | s service | ? help"
+                .into()
+        }
         Tab::Overview => {
             "overview: 1-5 tabs | / search | t window | s service | : commands | ? help".to_string()
         }
@@ -349,6 +353,9 @@ pub(crate) fn footer_text(state: &UiState) -> String {
             } else {
                 "Esc back to traces".into()
             }
+        }
+        Tab::Traces if state.findings.inspecting => {
+            "finding: n/N matches | j/k move | L logs | esc overview | ? help".into()
         }
         Tab::Traces => match state.trace_focus {
             TraceFocus::TraceList if state.baseline.is_some() => {
@@ -472,7 +479,8 @@ pub(crate) fn help_lines(state: &UiState) -> Vec<Line<'static>> {
     match Tab::ALL[state.active_tab] {
         Tab::Overview => {
             lines.push(Line::raw("overview"));
-            lines.push(Line::raw("  use tab to move to investigation panes"));
+            lines.push(Line::raw("  j/k or wheel     select a finding"));
+            lines.push(Line::raw("  enter or click   inspect supporting spans"));
         }
         Tab::Traces => match state.trace_focus {
             TraceFocus::TraceList => {
@@ -492,6 +500,10 @@ pub(crate) fn help_lines(state: &UiState) -> Vec<Line<'static>> {
             }
             TraceFocus::TraceTree => {
                 lines.push(Line::raw("trace tree"));
+                if state.findings.inspecting {
+                    lines.push(Line::raw("  n / N            next / previous match"));
+                    lines.push(Line::raw("  esc              back to findings"));
+                }
                 lines.push(Line::raw("  j / k            move visible spans"));
                 lines.push(Line::raw("  [ / ]            previous/next error span"));
                 lines.push(Line::raw("  p                jump to parent span"));
@@ -642,7 +654,8 @@ pub(crate) fn context_help_lines(state: &UiState) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     match Tab::ALL[state.active_tab] {
         Tab::Overview => {
-            lines.push(Line::raw("Start from a signal pane:"));
+            lines.push(Line::raw("  j/k     select finding"));
+            lines.push(Line::raw("  enter   inspect spans"));
             lines.push(Line::raw("  tab     switch panes"));
             lines.push(Line::raw("  s/t     service/window"));
             lines.push(Line::raw("  /       global search"));
@@ -776,6 +789,9 @@ pub(crate) fn trace_list_context(state: &UiState, rows: usize) -> Vec<String> {
 }
 
 pub(crate) fn trace_tree_context(state: &UiState) -> Vec<String> {
+    if let Some(f) = state.findings.opened() {
+        return vec![format!("{} · {} highlighted", f.title, f.spans.len())];
+    }
     if state.collapsed_trace_spans.is_empty() {
         Vec::new()
     } else {

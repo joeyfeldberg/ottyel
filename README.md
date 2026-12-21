@@ -32,7 +32,7 @@ remote infrastructure. `ottyel` is meant to be a serious local workstation:
 ## Screenshots
 
 <p>
-  <img src="docs/screenshots/overview.png" alt="Overview with ingest totals, per-service latency and errors, a needs-attention feed of failing traces and error logs, slowest traces, and LLM usage by model" />
+  <img src="docs/screenshots/overview.png" alt="Overview with ingest totals, per-service latency and errors, findings with supporting evidence, failing traces and error logs, slowest traces, and LLM usage by model" />
   <br /><strong>Overview</strong>: what is arriving, what is failing, and what is slow, at a glance.
 </p>
 
@@ -104,6 +104,52 @@ Or with OTLP/gRPC:
 export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
 ```
+
+## Investigate findings
+
+When a recent request triggers a local rule, **Overview** shows a **Findings**
+panel. Select a row with `j`/`k`, the arrow keys or the mouse. Press `Enter`
+or click **Inspect spans** to open the waterfall at the first match.
+Use `n` and `N` to jump between highlighted spans, `L` for related logs and
+`Esc` to return to Overview. Wider terminals show the evidence beside the trace.
+
+![Checkout trace with twelve matching inventory queries highlighted and their combined duration, threshold and hypothesis](docs/screenshots/finding.png)
+
+A finding describes a pattern worth checking. For example, twelve similar
+queries could be a lookup per item or intentional batch processing. Review
+the spans before changing the code. Detection runs locally without a model.
+The findings panel omits SQL text, tool arguments and input values. Opening a
+span exposes its recorded attributes as usual.
+
+| Rule | Default evidence |
+| --- | --- |
+| `repeated_queries` | 5 calls with the same SQL shape in one trace. Common numeric and single-quoted literals are normalized. |
+| `retries` | 2 recorded retries or 2 sequential failures followed by success with matching inputs. |
+| `failed_children` | 1 failed child under a parent explicitly marked OK. |
+| `duplicate_work` | 3 successful sibling calls with the same operation and recorded input. |
+| `tool_calls` | 3 executions of the same tool with matching arguments in an agent run. |
+| `context_multiplier`, `context_added_tokens` | Input tokens grow at least 3× and by 8,000 or more across sequential turns for the same model and conversation. |
+| `serial_calls`, `serial_percent` | 5 nonoverlapping sibling client calls with distinct inputs occupy at least 70% of the trace. |
+| `latency_multiplier`, `latency_samples` | Duration reaches 3× the p95 of at least 30 earlier requests with the same root service and operation. The baseline uses up to 100 prior matches. |
+
+To tune a rule, pass a JSON file to `ottyel serve --finding-rules rules.json`.
+Omitted keys keep their defaults. Zero disables the associated rule. For
+example, this file raises the query threshold and disables tool-loop detection.
+
+```json
+{
+  "repeated_queries": 10,
+  "tool_calls": 0
+}
+```
+
+The scan uses the first page of filtered traces, up to 500 requests, 10,000
+spans and 16 MiB of names and attributes per refresh. It skips traces with
+missing parents, multiple roots or invalid timing. Each refresh replaces
+the list. Mark intentional polling spans with `polling=true` or set
+`ottyel.ignore_repetition=true` to exclude them from repetition checks.
+Missing or redacted inputs can limit detection. The latency sample setting
+accepts 10–100 or zero.
 
 ## Compare requests
 

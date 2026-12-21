@@ -53,7 +53,7 @@ struct TraceDetailCacheKey {
 struct SnapshotRefreshResult {
     request_id: u64,
     filters: QueryFilters,
-    snapshot: Result<DashboardSnapshot>,
+    snapshot: Result<(DashboardSnapshot, Vec<crate::findings::Finding>)>,
 }
 
 #[derive(Debug, Default)]
@@ -100,14 +100,18 @@ struct TerminalEventUpdate {
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
-    match cli.command.unwrap_or(Command::Serve(ServeArgs::default())) {
-        Command::Serve(args) => serve(args).await,
+    match cli
+        .command
+        .unwrap_or_else(|| Command::Serve(Box::default()))
+    {
+        Command::Serve(args) => serve(*args).await,
         Command::Doctor(args) => doctor(args),
         Command::Mcp(args) => mcp(args),
     }
 }
 
 async fn serve(args: ServeArgs) -> Result<()> {
+    let rules = crate::findings::Rules::load(args.finding_rules.as_deref())?;
     let ingest_limits = crate::ingest::IngestLimits::try_from_args(&args)?;
     let writer_limits =
         crate::store::WriterLimits::new(args.max_otlp_writer_records, args.max_otlp_writer_bytes);
@@ -128,7 +132,7 @@ async fn serve(args: ServeArgs) -> Result<()> {
     let receiver = receiver.bind(&args.http_bind, &args.grpc_bind).await?;
     let server = tokio::spawn(receiver.serve(shutdown_rx));
 
-    let ui_result = run_terminal(&query, &ingest_probe, &args).await;
+    let ui_result = run_terminal(&query, &ingest_probe, &args, rules).await;
     let _ = shutdown_tx.send(true);
     let report = server.await.context("ingest task join failure")??;
     if !report.is_clean() {
@@ -173,11 +177,12 @@ async fn run_terminal(
     query: &QueryService,
     ingest_probe: &IngestProbe,
     args: &ServeArgs,
+    rules: crate::findings::Rules,
 ) -> Result<()> {
     let _guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))?;
     terminal.clear()?;
-    terminal_loop(&mut terminal, query, ingest_probe, args).await
+    terminal_loop(&mut terminal, query, ingest_probe, args, rules).await
 }
 
 async fn terminal_loop(
@@ -185,6 +190,7 @@ async fn terminal_loop(
     query: &QueryService,
     ingest_probe: &IngestProbe,
     args: &ServeArgs,
+    rules: crate::findings::Rules,
 ) -> Result<()> {
     let mut events = EventStream::new();
     let mut ingest_health_tick = interval(Duration::from_millis(INGEST_HEALTH_SAMPLE_MS));
@@ -203,11 +209,15 @@ async fn terminal_loop(
     if let Some(theme) = args.theme {
         state.theme = theme;
     }
+    let initial_rules = rules.clone();
     let initial_query = query.clone();
     let initial_filters = input::filters(&state, &[]);
-    let mut snapshot = task::spawn_blocking(move || initial_query.snapshot(&initial_filters))
-        .await
-        .context("initial snapshot task failed")??;
+    let (mut snapshot, findings) = task::spawn_blocking(move || {
+        initial_query.terminal_snapshot(&initial_filters, &initial_rules)
+    })
+    .await
+    .context("initial snapshot task failed")??;
+    state.findings.replace(findings);
     let mut render_cache = RenderCache::default();
     let mut trace_detail_cache = TraceDetailCache::default();
     let mut trace_paging = TraceListPager::default();
@@ -308,6 +318,7 @@ async fn terminal_loop(
                 spawn_snapshot_refresh(
                     query.clone(),
                     input::filters(&state, &snapshot.services),
+                    rules.clone(),
                     next_refresh_request_id,
                     refresh_tx.clone(),
                 );
@@ -320,7 +331,12 @@ async fn terminal_loop(
                     if current_filters == result_filters {
                         let trace_anchor = trace_paging::TraceListAnchor::capture(&snapshot, &state);
                         let selected_llm_span_id = selected_llm_span_id(&snapshot, &state);
-                        snapshot = result.snapshot?;
+                        let selected_span = state.findings.opened().and_then(|_| {
+                            crate::ui::selected_trace_span_detail(&snapshot, &state).map(|s| s.span_id)
+                        });
+                        let (next, findings) = result.snapshot?;
+                        snapshot = next;
+                        state.findings.replace(findings);
                         restore_selected_llm_span(&snapshot, &mut state, selected_llm_span_id);
                         trace_paging::sync_first_page_for_filters(
                             query,
@@ -338,6 +354,9 @@ async fn terminal_loop(
                             &mut trace_detail_cache,
                             &llm_timeline_cache,
                         )?;
+                        if let Some(id) = selected_span && state.findings.inspecting {
+                            focus_span(&mut state, &snapshot, &id);
+                        }
                         needs_redraw = true;
                     }
                 }
@@ -368,6 +387,7 @@ async fn terminal_loop(
                 match maybe_event.transpose()? {
                     Some(event) => {
                         let size = terminal.size()?;
+                        let filters_before = input::filters(&state, &snapshot.services);
                         let update = handle_terminal_event(
                             event,
                             ratatui::layout::Rect::new(0, 0, size.width, size.height),
@@ -381,6 +401,10 @@ async fn terminal_loop(
                                 trace_page_tx: &trace_page_tx,
                             },
                         )?;
+                        if input::filters(&state, &snapshot.services) != filters_before {
+                            state.findings = Default::default();
+                            snapshot_tick.reset_immediately();
+                        }
                         if update.quit {
                             break;
                         }
@@ -485,6 +509,15 @@ impl TerminalEventContext<'_> {
                     self.trace_detail_cache,
                     self.llm_timeline_cache,
                 )?;
+                if let Some(id) = self
+                    .state
+                    .findings
+                    .opened()
+                    .and_then(|f| f.spans.first())
+                    .cloned()
+                {
+                    focus_span(self.state, self.snapshot, &id);
+                }
                 Ok(true)
             }
             InputOutcome::RefreshSnapshot => {
@@ -514,6 +547,13 @@ impl TerminalEventContext<'_> {
             }
             InputOutcome::Quit => Ok(false),
         }
+    }
+}
+
+fn focus_span(state: &mut UiState, snapshot: &DashboardSnapshot, id: &str) {
+    let rows = crate::ui::trace_tree_rows(&snapshot.selected_trace, &state.collapsed_trace_spans);
+    if let Some(index) = rows.iter().position(|row| row.span.span_id == id) {
+        state.selected_trace_span = index;
     }
 }
 
@@ -744,11 +784,12 @@ fn snapshot_refresh_interval_ms(tick_rate_ms: u64) -> u64 {
 fn spawn_snapshot_refresh(
     query: QueryService,
     filters: QueryFilters,
+    rules: crate::findings::Rules,
     request_id: u64,
     refresh_tx: mpsc::UnboundedSender<SnapshotRefreshResult>,
 ) {
     task::spawn_blocking(move || {
-        let snapshot = query.snapshot(&filters);
+        let snapshot = query.terminal_snapshot(&filters, &rules);
         let _ = refresh_tx.send(SnapshotRefreshResult {
             request_id,
             filters,

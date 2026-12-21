@@ -1245,6 +1245,7 @@ fn long_llm_badges_shrink_without_moving_the_waterfall_or_dropping_durations() {
         trace_window(&spans),
         line_width,
         Palette::from_theme(Theme::Ember),
+        &Default::default(),
     )
     .into_iter()
     .map(|line| line.to_string())

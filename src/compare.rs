@@ -182,71 +182,7 @@ struct Tree<'a> {
 
 impl<'a> Tree<'a> {
     fn new(spans: &'a [SpanDetail]) -> Self {
-        let ids: HashMap<_, _> = spans
-            .iter()
-            .enumerate()
-            .map(|(i, s)| (s.span_id.as_str(), i))
-            .collect();
-        let mut children = HashMap::<_, Vec<_>>::new();
-        let mut roots = spans.iter().filter(|s| s.parent_span_id.is_empty());
-        let root = roots.next();
-        let mut incomplete = match root {
-            None => Some("missing root"),
-            Some(_) if roots.next().is_some() => Some("multiple roots"),
-            _ => None,
-        };
-        let mut tokens = Measurement::<u64>::default();
-        let mut cost = Measurement::<f64>::default();
-        let mut llm_calls = 0;
-        let mut errors = 0;
-        let mut timing = true;
-        let mut start = i64::MAX;
-        let mut end = i64::MIN;
-        for (i, s) in spans.iter().enumerate() {
-            let parent = ids.get(s.parent_span_id.as_str()).copied();
-            if !s.parent_span_id.is_empty() && parent.is_none() {
-                incomplete.get_or_insert("missing parent");
-            }
-            children.entry(parent).or_default().push(i);
-            timing &= s.start_time_unix_nano > 0 && s.end_time_unix_nano >= s.start_time_unix_nano;
-            start = start.min(s.start_time_unix_nano);
-            end = end.max(s.end_time_unix_nano);
-            errors += usize::from(matches!(
-                s.status_code.as_str(),
-                "STATUS_CODE_ERROR" | "ERROR"
-            ));
-            if let Some(llm) = &s.llm {
-                llm_calls += 1;
-                if let Some(n) = llm
-                    .total_tokens
-                    .or_else(|| llm.input_tokens?.checked_add(llm.output_tokens?))
-                {
-                    tokens.total = tokens.total.saturating_add(n);
-                    tokens.reported += 1;
-                }
-                if let Some(n) = llm.cost {
-                    cost.total += n;
-                    cost.reported += 1;
-                }
-            }
-        }
-        if !timing {
-            incomplete.get_or_insert("missing timing");
-        }
-        let label = root.unwrap_or(&spans[0]);
-        let summary = Summary {
-            id: label.trace_id.clone(),
-            service: label.service_name.clone(),
-            operation: label.span_name.clone(),
-            start,
-            elapsed: timing.then(|| (end - start) as f64 / 1e6),
-            errors,
-            calls: spans.len(),
-            llm_calls,
-            tokens,
-            cost,
-            incomplete,
-        };
+        let (summary, children) = summarize(spans);
         Self {
             spans,
             children,
@@ -254,7 +190,82 @@ impl<'a> Tree<'a> {
             summary,
         }
     }
+}
 
+pub(crate) type Children = HashMap<Option<usize>, Vec<usize>>;
+
+/// Shared request identity, completeness checks and elapsed time. Findings
+/// do not need the comparison's potentially sensitive per-call field diff.
+pub(crate) fn summarize(spans: &[SpanDetail]) -> (Summary, Children) {
+    let ids: HashMap<_, _> = spans
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.span_id.as_str(), i))
+        .collect();
+    let mut children = HashMap::<_, Vec<_>>::new();
+    let mut roots = spans.iter().filter(|s| s.parent_span_id.is_empty());
+    let root = roots.next();
+    let mut incomplete = match root {
+        None => Some("missing root"),
+        Some(_) if roots.next().is_some() => Some("multiple roots"),
+        _ => None,
+    };
+    let mut tokens = Measurement::<u64>::default();
+    let mut cost = Measurement::<f64>::default();
+    let mut llm_calls = 0;
+    let mut errors = 0;
+    let mut timing = true;
+    let mut start = i64::MAX;
+    let mut end = i64::MIN;
+    for (i, s) in spans.iter().enumerate() {
+        let parent = ids.get(s.parent_span_id.as_str()).copied();
+        if !s.parent_span_id.is_empty() && parent.is_none() {
+            incomplete.get_or_insert("missing parent");
+        }
+        children.entry(parent).or_default().push(i);
+        timing &= s.start_time_unix_nano > 0 && s.end_time_unix_nano >= s.start_time_unix_nano;
+        start = start.min(s.start_time_unix_nano);
+        end = end.max(s.end_time_unix_nano);
+        errors += usize::from(matches!(
+            s.status_code.as_str(),
+            "STATUS_CODE_ERROR" | "ERROR"
+        ));
+        if let Some(llm) = &s.llm {
+            llm_calls += 1;
+            if let Some(n) = llm
+                .total_tokens
+                .or_else(|| llm.input_tokens?.checked_add(llm.output_tokens?))
+            {
+                tokens.total = tokens.total.saturating_add(n);
+                tokens.reported += 1;
+            }
+            if let Some(n) = llm.cost {
+                cost.total += n;
+                cost.reported += 1;
+            }
+        }
+    }
+    if !timing {
+        incomplete.get_or_insert("missing timing");
+    }
+    let label = root.unwrap_or(&spans[0]);
+    let summary = Summary {
+        id: label.trace_id.clone(),
+        service: label.service_name.clone(),
+        operation: label.span_name.clone(),
+        start,
+        elapsed: timing.then(|| (end - start) as f64 / 1e6),
+        errors,
+        calls: spans.len(),
+        llm_calls,
+        tokens,
+        cost,
+        incomplete,
+    };
+    (summary, children)
+}
+
+impl Tree<'_> {
     fn siblings(&self, parent: Option<usize>) -> BTreeMap<(&str, &str), Vec<usize>> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for &i in self.children.get(&parent).into_iter().flatten() {

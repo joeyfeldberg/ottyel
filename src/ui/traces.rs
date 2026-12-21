@@ -30,6 +30,15 @@ pub(crate) fn render(
         return;
     }
 
+    let (area, sidebar) = super::findings::trace_areas(area, state);
+    let finding = state.findings.opened();
+    if let (Some(f), Some(side)) = (finding, sidebar) {
+        super::findings::render_evidence(frame, side, f, palette);
+    }
+    let matches: HashSet<_> = finding
+        .into_iter()
+        .flat_map(|f| f.spans.iter().map(String::as_str))
+        .collect();
     let [tree_area, detail_area] = geometry::trace_detail_sections(area, state.trace_split_pct);
     let tree_rows = trace_tree_rows(&snapshot.selected_trace, &state.collapsed_trace_spans);
     let window = trace_window(&snapshot.selected_trace);
@@ -38,7 +47,21 @@ pub(crate) fn render(
         .traces
         .get(state.selected_trace)
         .map(|trace| {
-            trace_summary_lines(trace, palette)
+            let root_ok = finding.is_some()
+                && snapshot.selected_trace.iter().any(|s| {
+                    s.parent_span_id.is_empty() && style::status_label(&s.status_code) == "ok"
+                });
+            let mut header = trace_summary_lines(trace, root_ok, palette);
+            if let Some(f) = finding
+                && sidebar.is_none()
+            {
+                header[2] = Line::from(vec![
+                    style::colored(format!("{}  ", f.observed), palette.warning),
+                    style::plain(f.threshold.clone(), palette),
+                    style::muted(format!("  ·  {}", f.evidence), palette),
+                ]);
+            }
+            header
                 .into_iter()
                 .chain(build_trace_tree_lines(
                     &tree_rows,
@@ -47,6 +70,7 @@ pub(crate) fn render(
                     window,
                     tree_line_width,
                     palette,
+                    &matches,
                 ))
                 .collect::<Vec<_>>()
         })
@@ -219,9 +243,12 @@ fn render_trace_list(
 
 fn trace_summary_lines(
     trace: &crate::domain::TraceSummary,
+    root_ok: bool,
     palette: Palette,
 ) -> Vec<Line<'static>> {
-    let status = if trace.error_count > 0 {
+    let status = if root_ok && trace.error_count > 0 {
+        style::badge("ROOT OK", palette.success, palette)
+    } else if trace.error_count > 0 {
         style::badge("ERROR", palette.error, palette)
     } else {
         style::badge("OK", palette.success, palette)
@@ -514,6 +541,7 @@ pub(crate) fn build_trace_tree_lines(
     trace_window: TraceWindow,
     line_width: usize,
     palette: Palette,
+    matches: &HashSet<&str>,
 ) -> Vec<Line<'static>> {
     if rows.is_empty() {
         return vec![Line::raw("No spans recorded for this trace.")];
@@ -535,7 +563,15 @@ pub(crate) fn build_trace_tree_lines(
                 Style::default()
             };
             let indent = "  ".repeat(row.depth);
-            let prefix = format!("{indent}{}", row.disclosure());
+            let matched = matches.contains(row.span.span_id.as_str());
+            let mut prefix = format!("{indent}{}", row.disclosure());
+            if matched {
+                if prefix.starts_with(' ') {
+                    prefix.replace_range(..1, "•");
+                } else {
+                    prefix.insert_str(0, "• ");
+                }
+            }
             let duration = format_duration_compact(row.span.duration_ms);
             let display_name = trace_row_display_name(&row.span);
             let mut badges = trace_row_badges(&row.span);
@@ -594,9 +630,22 @@ pub(crate) fn build_trace_tree_lines(
             let mut spans = vec![
                 Span::styled(
                     prefix,
-                    Style::default().fg(palette.muted).patch(selection_style),
+                    Style::default()
+                        .fg(if matched {
+                            palette.warning
+                        } else {
+                            palette.muted
+                        })
+                        .patch(selection_style),
                 ),
-                Span::styled(name, name_style),
+                Span::styled(
+                    name,
+                    if matched {
+                        name_style.fg(palette.warning)
+                    } else {
+                        name_style
+                    },
+                ),
             ];
             spans.extend(render_badges(&badges, selection_style, palette));
             spans.extend([
@@ -610,7 +659,7 @@ pub(crate) fn build_trace_tree_lines(
                     Style::default()
                         .fg(if row.span.status_code == "STATUS_CODE_ERROR" {
                             palette.error
-                        } else if row.is_critical {
+                        } else if matched || row.is_critical {
                             palette.warning
                         } else {
                             palette.accent
