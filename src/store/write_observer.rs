@@ -255,8 +255,8 @@ fn saturating_increment(counter: &AtomicU64) {
 
 #[cfg(any(test, feature = "benchmark-support"))]
 fn saturating_add(counter: &AtomicU64, value: u64) {
-    let _ = counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_add(value))
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        current.saturating_add(value)
     });
 }
 
