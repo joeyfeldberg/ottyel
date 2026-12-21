@@ -159,6 +159,86 @@ impl LayoutPreset {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ComparisonView {
+    pub request: crate::compare::Request,
+    pub result: Option<std::sync::Arc<Result<crate::compare::Report, String>>>,
+    pub group: usize,
+    pub call: Option<usize>,
+    pub revealed: bool,
+    pub scroll: u16,
+}
+
+impl ComparisonView {
+    pub fn new(request: crate::compare::Request) -> Self {
+        Self {
+            request,
+            result: None,
+            group: 0,
+            call: None,
+            revealed: false,
+            scroll: 0,
+        }
+    }
+
+    pub fn report(&self) -> Option<&crate::compare::Report> {
+        self.result.as_deref()?.as_ref().ok()
+    }
+
+    pub fn current_group(&self) -> Option<&crate::compare::Group> {
+        self.report()?.groups.get(self.group)
+    }
+
+    pub fn current_row(&self) -> Option<&crate::compare::Row> {
+        let group = self.current_group()?;
+        self.report()?
+            .rows
+            .get(group.rows.start + self.call.unwrap_or_default())
+    }
+
+    pub fn expand(&mut self) {
+        if let Some(group) = self.current_group() {
+            if group.rows.len() > 1 && self.call.is_none() {
+                self.call = Some(0);
+            } else {
+                self.revealed = !self.revealed;
+            }
+            self.scroll = 0;
+        }
+    }
+
+    pub fn back(&mut self) -> bool {
+        if self.revealed {
+            self.revealed = false;
+            self.scroll = 0;
+            true
+        } else {
+            self.call.take().is_some()
+        }
+    }
+
+    pub fn update(&mut self, result: Result<crate::compare::Report, String>) {
+        // A new neighbor in history must not disrupt a manual inspection.
+        if !matches!((self.report(), &result), (Some(old), Ok(new))
+            if old.a == new.a && old.b == new.b && old.rows == new.rows)
+        {
+            self.call = None;
+            self.select(0);
+        }
+        self.result = Some(std::sync::Arc::new(result));
+    }
+
+    pub fn select(&mut self, index: usize) {
+        if self.call.is_some() {
+            self.call = Some(index);
+        } else {
+            self.group = index;
+        }
+        self.revealed = false;
+        self.scroll = 0;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct UiState {
     pub theme: Theme,
     pub active_tab: usize,
@@ -168,6 +248,8 @@ pub struct UiState {
     pub metric_split_pct: u16,
     pub llm_split_pct: u16,
     pub trace_view_mode: TraceViewMode,
+    pub baseline: Option<crate::domain::TraceSummary>,
+    pub(crate) comparison: Option<ComparisonView>,
     pub selected_trace: usize,
     pub trace_list_scroll: usize,
     pub trace_list_follow_selected: bool,
@@ -252,6 +334,8 @@ impl Default for UiState {
             metric_split_pct: 52,
             llm_split_pct: 55,
             trace_view_mode: TraceViewMode::List,
+            baseline: None,
+            comparison: None,
             selected_trace: 0,
             trace_list_scroll: 0,
             trace_list_follow_selected: true,

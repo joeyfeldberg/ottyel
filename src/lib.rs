@@ -1,5 +1,6 @@
 pub mod app;
 pub mod commands;
+mod compare;
 pub mod config;
 pub mod domain;
 pub mod ingest;

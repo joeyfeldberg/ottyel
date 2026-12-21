@@ -687,3 +687,269 @@ fn write_readme_screens() {
         .unwrap();
     }
 }
+
+fn checkout_comparison(seed: u64, start: u64, queries: u64) -> ExportTraceServiceRequest {
+    let mut trace = Builder::new(seed, start);
+    let slow = queries > 4;
+    let root = trace.span(
+        None,
+        "POST /checkout",
+        SERVER,
+        0,
+        if slow { 698 } else { 184 },
+        vec![text("http.route", "/checkout")],
+        None,
+    );
+    for n in 0..queries {
+        trace.span(
+            Some(root),
+            "SELECT inventory",
+            CLIENT,
+            10 + 18 * n,
+            14,
+            vec![
+                text("db.system", "postgresql"),
+                text("db.statement", "SELECT stock FROM inventory WHERE sku = $1"),
+            ],
+            None,
+        );
+    }
+    trace.span(
+        Some(root),
+        "Draft receipt",
+        CLIENT,
+        18 * queries + 12,
+        if slow { 108 } else { 72 },
+        vec![
+            text("gen_ai.request.model", "local-small"),
+            text(
+                "llm.prompt",
+                if slow {
+                    "Summarize every item."
+                } else {
+                    "Summarize this order."
+                },
+            ),
+            text(
+                "llm.response",
+                if slow {
+                    "27 items ready to ship."
+                } else {
+                    "Order confirmed."
+                },
+            ),
+            text(
+                "tool.arguments",
+                if slow {
+                    r#"{"itemized":true}"#
+                } else {
+                    r#"{"itemized":false}"#
+                },
+            ),
+            int("gen_ai.usage.total_tokens", if slow { 864 } else { 240 }),
+            double("gen_ai.usage.cost", if slow { 0.0124 } else { 0.0032 }),
+        ],
+        None,
+    );
+    if slow {
+        trace.span(
+            Some(root),
+            "payment retry",
+            CLIENT,
+            620,
+            52,
+            vec![],
+            Some("gateway timeout"),
+        );
+    } else {
+        trace.span(Some(root), "cache lookup", CLIENT, 1, 7, vec![], None);
+    }
+    trace.export("checkout-api")
+}
+
+#[test]
+fn pinned_checkout_follows_later_roots_and_manual_override_stays_put() {
+    use crate::compare::{Change, Request};
+    let directory = tempdir().unwrap();
+    let store = Store::open(&directory.path().join("checkout.db"), 24, 10000).unwrap();
+    let query = QueryService::new(store.clone(), 1);
+    let start = now() - 10000 * MS;
+    let mut baseline = checkout_comparison(1, start, 4);
+    // A child service that sorts before the root must not become the match key.
+    let mut child = baseline.resource_spans[0].clone();
+    child.resource = resource("account");
+    child.scope_spans[0].spans = vec![
+        baseline.resource_spans[0].scope_spans[0]
+            .spans
+            .pop()
+            .unwrap(),
+    ];
+    baseline.resource_spans.push(child);
+    store.ingest_traces(baseline).unwrap();
+    let a = query
+        .snapshot(&QueryFilters::default())
+        .unwrap()
+        .traces
+        .remove(0);
+    assert_eq!(a.service_name, "checkout-api");
+    let request = Request::Follow(a.trace_id.clone());
+    assert!(
+        query
+            .comparison(&Request::Previous(a.trace_id.clone()))
+            .is_err()
+    );
+    assert!(query.comparison(&request).unwrap().b.is_none());
+    store
+        .ingest_traces(checkout_comparison(2, start + 1000 * MS, 27))
+        .unwrap();
+    store
+        .ingest_traces(simple_trace(
+            3,
+            start + 2000 * MS,
+            "account",
+            "POST /checkout",
+            90,
+        ))
+        .unwrap();
+    store
+        .ingest_traces(simple_trace(
+            4,
+            start + 3000 * MS,
+            "checkout-api",
+            "GET /cart",
+            90,
+        ))
+        .unwrap();
+    let report = query.comparison(&request).unwrap();
+    let group = &report.groups[0];
+    assert_eq!((group.before, group.after), (4, 27));
+    assert_eq!(report.rows[group.rows.start].operation, "SELECT inventory");
+    assert_eq!(
+        report
+            .rows
+            .iter()
+            .filter(|r| r.operation == "SELECT inventory" && r.change == Change::Added)
+            .count(),
+        23
+    );
+    assert_eq!(report.a.tokens.total, 240);
+    let b = report.b.unwrap();
+    assert_eq!(b.tokens.total, 864);
+    assert_eq!(b.cost.total, 0.0124);
+    assert_eq!(b.errors, 1);
+    store
+        .ingest_traces(checkout_comparison(5, start + 4000 * MS, 4))
+        .unwrap();
+    let latest = query.comparison(&request).unwrap();
+    let newest_id = latest.b.unwrap().id;
+    assert_ne!(newest_id, b.id);
+    assert_eq!(latest.older.as_ref(), Some(&b.id));
+    let previous = query
+        .comparison(&Request::Previous(newest_id.clone()))
+        .unwrap();
+    assert_eq!(previous.a.id, b.id);
+    let manual = query
+        .comparison(&Request::Pair {
+            baseline: a.trace_id,
+            selected: latest.older.unwrap(),
+        })
+        .unwrap();
+    assert_eq!(manual.b.unwrap().id, b.id);
+    assert_eq!(manual.newer, Some(newest_id));
+}
+
+#[test]
+fn comparison_hides_recorded_values_until_requested_and_on_refresh() {
+    let directory = tempdir().unwrap();
+    let store = Store::open(&directory.path().join("checkout.db"), 24, 10000).unwrap();
+    let query = QueryService::new(store.clone(), 10);
+    let start = now() - 10000 * MS;
+    store
+        .ingest_traces(checkout_comparison(1, start, 4))
+        .unwrap();
+    store
+        .ingest_traces(checkout_comparison(2, start + 1000 * MS, 27))
+        .unwrap();
+    let snapshot = query.snapshot(&QueryFilters::default()).unwrap();
+    let mut view = super::ComparisonView::new(crate::compare::Request::Follow(
+        snapshot.traces[1].trace_id.clone(),
+    ));
+    let report = query.comparison(&view.request).unwrap();
+    let index = report
+        .groups
+        .iter()
+        .position(|g| report.rows[g.rows.start].operation == "Draft receipt")
+        .unwrap();
+    view.update(Ok(report));
+    view.select(index);
+    let render_diff = |view: &super::ComparisonView| {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                super::comparison::render(
+                    frame,
+                    frame.area(),
+                    view,
+                    super::Palette::from_theme(Theme::Ember),
+                )
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<String>()
+    };
+    let hidden = render_diff(&view);
+    assert!(hidden.contains("23 extra calls") && hidden.contains("4 → 27"));
+    assert!(hidden.contains("514 ms slower") && hidden.contains("1 more error"));
+    assert_eq!(hidden.matches("SELECT inventory").count(), 1);
+    assert!(hidden.contains("Show calls") && hidden.contains("Show values"));
+    for value in ["Summarize", "Order confirmed", "itemized"] {
+        assert!(!hidden.contains(value));
+    }
+    // Exercise the visible action targets, including the centered wide layout.
+    let area = Rect::new(0, 0, 120, 40);
+    let click = |view: &mut super::ComparisonView, label: &str| {
+        let screen = render_diff(view);
+        let i = screen[..screen.find(label).unwrap()].chars().count() as u16;
+        super::comparison::click(view, area, i % 120, i / 120);
+    };
+    click(&mut view, "Show calls");
+    assert!(view.call.is_some());
+    assert!(render_diff(&view).contains("Call 27"));
+    click(&mut view, "Back");
+    assert!(view.call.is_none());
+    click(&mut view, "Draft receipt");
+    assert!(!view.revealed);
+    assert_eq!(view.group, index);
+    let row = render_diff(&view);
+    let action = row.find("Draft receipt").unwrap();
+    let pos = action + row[action..].find("Show values").unwrap();
+    let i = row[..pos].chars().count() as u16;
+    super::comparison::click(&mut view, area, i % 120, i / 120);
+    let visible = render_diff(&view);
+    for value in ["Summarize", "Order confirmed", "itemized"] {
+        assert!(visible.contains(value));
+    }
+    super::comparison::navigate(&mut view, 100);
+    super::comparison::sync_scroll(
+        &mut view,
+        Rect::new(0, 0, 80, 22),
+        super::Palette::from_theme(Theme::Ember),
+    );
+    assert!(view.scroll > 0);
+    super::comparison::sync_scroll(
+        &mut view,
+        Rect::new(0, 0, 120, 60),
+        super::Palette::from_theme(Theme::Ember),
+    );
+    assert_eq!(view.scroll, 0);
+    store
+        .ingest_traces(checkout_comparison(3, start + 2000 * MS, 4))
+        .unwrap();
+    view.update(query.comparison(&view.request).map_err(|e| e.to_string()));
+    assert!(!view.revealed);
+}

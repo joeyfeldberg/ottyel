@@ -224,6 +224,9 @@ async fn terminal_loop(
     let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
     let (trace_page_tx, mut trace_page_rx) = mpsc::unbounded_channel();
     let (llm_refresh_tx, mut llm_refresh_rx) = mpsc::unbounded_channel();
+    let (comparison_tx, mut comparison_rx) = mpsc::unbounded_channel();
+    let mut comparison_pending = false;
+    let mut refresh_comparison = false;
     let mut refresh_in_flight = false;
     let mut next_refresh_request_id = 0_u64;
     let mut needs_redraw = true;
@@ -265,7 +268,31 @@ async fn terminal_loop(
         }
         trace_paging::ensure_prefetch(query, &state, &snapshot, &mut trace_paging, &trace_page_tx);
 
+        // Keep the UI responsive for large traces. Only one comparison can run at
+        // once, and a late response must never replace a new manual selection.
+        if !comparison_pending
+            && state.active_tab == Tab::Traces.index()
+            && let Some(view) = &state.comparison
+            && (view.result.is_none() || refresh_comparison)
+        {
+            comparison_pending = true;
+            refresh_comparison = false;
+            let request = view.request.clone();
+            let tx = comparison_tx.clone();
+            let query = query.clone();
+            task::spawn_blocking(move || {
+                let result = query.comparison(&request).map_err(|err| err.to_string());
+                let _ = tx.send((request, result));
+            });
+        }
         tokio::select! {
+            Some((request, result)) = comparison_rx.recv() => {
+                comparison_pending = false;
+                if let Some(view) = &mut state.comparison && view.request == request {
+                    view.update(result);
+                    needs_redraw = true;
+                }
+            }
             _ = render_tick.tick() => render_ready = true,
             _ = ingest_health_tick.tick() => {
                 let view = ingest_health.update(ingest_probe.sample(), SystemTime::now());
@@ -275,6 +302,7 @@ async fn terminal_loop(
                 }
             }
             _ = snapshot_tick.tick(), if !refresh_in_flight => {
+                refresh_comparison = true;
                 refresh_in_flight = true;
                 next_refresh_request_id = next_refresh_request_id.saturating_add(1);
                 spawn_snapshot_refresh(

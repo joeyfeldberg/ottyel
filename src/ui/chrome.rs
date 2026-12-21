@@ -333,10 +333,29 @@ pub(crate) fn footer_text(state: &UiState) -> String {
         Tab::Overview => {
             "overview: 1-5 tabs | / search | t window | s service | : commands | ? help".to_string()
         }
+        Tab::Traces if state.comparison.is_some() => {
+            let view = state.comparison.as_ref().unwrap();
+            if view.revealed {
+                "↑/↓ scroll | Esc back".into()
+            } else if let Some(group) = view.current_group() {
+                let action = if group.rows.len() > 1 && view.call.is_none() {
+                    "show calls"
+                } else if view.current_row().is_some_and(|r| r.fields.is_empty()) {
+                    "details"
+                } else {
+                    "show values"
+                };
+                format!("↑/↓ select | Enter {action} | Esc back | ? help")
+            } else {
+                "Esc back to traces".into()
+            }
+        }
         Tab::Traces => match state.trace_focus {
+            TraceFocus::TraceList if state.baseline.is_some() => {
+                "c compare with pin | a follow latest | u unpin | Enter open trace".into()
+            }
             TraceFocus::TraceList => {
-                "traces: j/k select | enter open | e next error | / search | : commands | ? help"
-                    .to_string()
+                "c compare with previous | Enter open trace | b pin | ? help".into()
             }
             TraceFocus::TraceTree => {
                 "trace: j/k move | l span detail | L logs | e next error | esc back | ? help"
@@ -378,6 +397,9 @@ pub(crate) fn footer_text(state: &UiState) -> String {
 }
 
 pub(crate) fn help_title(state: &UiState) -> String {
+    if state.active_tab == Tab::Traces.index() && state.comparison.is_some() {
+        return "Help: Trace comparison".into();
+    }
     match Tab::ALL[state.active_tab] {
         Tab::Overview => "Help: Overview".to_string(),
         Tab::Traces => match state.trace_focus {
@@ -408,6 +430,28 @@ pub(crate) fn help_title(state: &UiState) -> String {
 }
 
 pub(crate) fn help_lines(state: &UiState) -> Vec<Line<'static>> {
+    if state.active_tab == Tab::Traces.index() && state.comparison.is_some() {
+        let mut lines = vec![
+            Line::raw("  ↑ / ↓     select a change or scroll values"),
+            Line::raw("  Enter     open the highlighted action"),
+            Line::raw("  Esc       go back"),
+            Line::raw(""),
+            Line::raw("To choose your own pair, return to Traces."),
+            Line::raw("Click Pin on the first row and Compare on the other."),
+            Line::raw(""),
+            Line::raw("With a pin, use a to follow new requests."),
+            Line::raw("Use [ and ] to step through matching requests."),
+            Line::raw("Press u to clear the pin."),
+        ];
+        if let Some(report) = state.comparison.as_ref().and_then(|v| v.report()) {
+            lines.push(Line::raw(""));
+            lines.push(Line::raw(format!("Before   {}", report.a.id)));
+            if let Some(b) = &report.b {
+                lines.push(Line::raw(format!("After    {}", b.id)));
+            }
+        }
+        return lines;
+    }
     let mut lines = vec![
         Line::raw("global"),
         Line::raw("  tab / shift-tab  switch panes"),
@@ -435,6 +479,15 @@ pub(crate) fn help_lines(state: &UiState) -> Vec<Line<'static>> {
                 lines.push(Line::raw("trace list"));
                 lines.push(Line::raw("  j / k            move traces"));
                 lines.push(Line::raw("  enter            open selected trace"));
+                lines.push(Line::raw(
+                    "  c                compare with previous or pinned request",
+                ));
+                lines.push(Line::raw(
+                    "  b                pin or unpin selected request",
+                ));
+                lines.push(Line::raw(
+                    "  a                follow new requests against pin",
+                ));
                 lines.push(Line::raw("  e                toggle errors-only traces"));
             }
             TraceFocus::TraceTree => {
@@ -553,6 +606,9 @@ pub(crate) fn help_lines(state: &UiState) -> Vec<Line<'static>> {
 }
 
 pub(crate) fn context_help_title(state: &UiState) -> String {
+    if state.active_tab == Tab::Traces.index() && state.comparison.is_some() {
+        return "Hints: Comparison".into();
+    }
     match Tab::ALL[state.active_tab] {
         Tab::Overview => "Hints: Overview".to_string(),
         Tab::Traces => match state.trace_focus {
@@ -593,7 +649,18 @@ pub(crate) fn context_help_lines(state: &UiState) -> Vec<Line<'static>> {
         }
         Tab::Traces => match state.trace_focus {
             TraceFocus::TraceList => {
+                if state.comparison.is_some() {
+                    return vec![
+                        Line::raw("j/k     move or scroll"),
+                        Line::raw("enter   open selected action"),
+                        Line::raw("esc     go back"),
+                        Line::raw("a       follow if pinned"),
+                        Line::raw("u       unpin"),
+                    ];
+                }
                 lines.push(Line::raw("Pick a trace to inspect:"));
+                lines.push(Line::raw("  c       compare requests"));
+                lines.push(Line::raw("  b       pin request"));
                 lines.push(Line::raw("  j/k     select trace"));
                 lines.push(Line::raw("  enter   open tree"));
                 lines.push(Line::raw("  e       errors only"));
@@ -690,7 +757,18 @@ pub(crate) fn log_feed_context(state: &UiState, rows: usize) -> Vec<String> {
 }
 
 pub(crate) fn trace_list_context(state: &UiState, rows: usize) -> Vec<String> {
-    let mut parts = vec![format!("{rows} traces")];
+    let mut parts = vec![if rows == 1 {
+        "1 trace".into()
+    } else {
+        format!("{rows} traces")
+    }];
+    if let Some(a) = &state.baseline {
+        parts.push(format!(
+            "Pinned {} at {} · Compare another row or Follow new requests",
+            truncate(&a.root_name, 24),
+            super::format::clock(a.started_at_unix_nano)
+        ));
+    }
     if state.errors_only {
         parts.push("errors only".to_string());
     }

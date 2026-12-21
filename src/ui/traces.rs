@@ -21,6 +21,10 @@ pub(crate) fn render(
     trace_detail_lines: &[Line<'static>],
     palette: Palette,
 ) {
+    if let Some(view) = &state.comparison {
+        super::comparison::render(frame, area, view, palette);
+        return;
+    }
     if state.trace_view_mode == TraceViewMode::List {
         render_trace_list(frame, area, snapshot, state, palette);
         return;
@@ -75,6 +79,21 @@ pub(crate) fn render(
     );
 }
 
+// Keep mouse targets aligned with the fixed-width action column.
+const ACTION_WIDTH: u16 = 17;
+
+pub(crate) fn trace_action_at(area: Rect, x: u16) -> Option<char> {
+    let right = area.right().saturating_sub(2);
+    if x >= right || area.width < 76 {
+        return None;
+    }
+    match right - x {
+        1..=7 => Some('b'),
+        9..=ACTION_WIDTH => Some('c'),
+        _ => None,
+    }
+}
+
 fn render_trace_list(
     frame: &mut Frame<'_>,
     area: Rect,
@@ -82,11 +101,7 @@ fn render_trace_list(
     state: &UiState,
     palette: Palette,
 ) {
-    let slowest = snapshot
-        .traces
-        .iter()
-        .map(|trace| trace.duration_ms)
-        .fold(0.0_f64, f64::max);
+    let compact = area.width < 105;
     let rows: Vec<Row<'_>> = snapshot
         .traces
         .iter()
@@ -94,25 +109,30 @@ fn render_trace_list(
         .skip(state.trace_list_scroll)
         .take(geometry::table_viewport_height(area))
         .map(|(idx, trace)| {
-            let (dot, dot_color) = if trace.error_count > 0 {
-                ("●", palette.error)
+            let pinned = state
+                .baseline
+                .as_ref()
+                .is_some_and(|a| a.trace_id == trace.trace_id);
+            let dot_color = if trace.error_count > 0 {
+                palette.error
             } else {
-                ("●", palette.success)
+                palette.success
             };
             let errors = if trace.error_count > 0 {
                 style::colored(trace.error_count.to_string(), palette.error)
             } else {
                 style::muted("0", palette)
             };
-            let share = if slowest > 0.0 {
-                trace.duration_ms / slowest
-            } else {
-                0.0
-            };
+            let action = if pinned { " Follow  " } else { " Compare " };
+            let pin = if pinned { " Unpin " } else { "  Pin  " };
             Row::new(vec![
-                Cell::from(style::colored(dot, dot_color)),
+                Cell::from(style::colored("●", dot_color)),
                 Cell::from(style::muted(
-                    format_trace_timestamp(trace.started_at_unix_nano),
+                    if compact {
+                        super::format::clock(trace.started_at_unix_nano)
+                    } else {
+                        format_trace_timestamp(trace.started_at_unix_nano)
+                    },
                     palette,
                 )),
                 Cell::from(style::colored(
@@ -123,14 +143,31 @@ fn render_trace_list(
                 Cell::from(Line::from(trace.span_count.to_string()).right_aligned()),
                 Cell::from(Line::from(errors).right_aligned()),
                 Cell::from(Line::from(format_duration_compact(trace.duration_ms)).right_aligned()),
-                Cell::from(style::colored(
-                    style::bar(share, 10),
-                    if trace.error_count > 0 {
-                        palette.error
-                    } else {
-                        palette.accent
-                    },
-                )),
+                Cell::from(Line::from(vec![
+                    Span::styled(
+                        action,
+                        Style::default()
+                            .bg(if idx == state.selected_trace {
+                                palette.accent
+                            } else {
+                                palette.surface
+                            })
+                            .fg(if idx == state.selected_trace {
+                                palette.background
+                            } else {
+                                palette.accent
+                            }),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(
+                        pin,
+                        Style::default().bg(palette.surface).fg(if pinned {
+                            palette.warning
+                        } else {
+                            palette.foreground
+                        }),
+                    ),
+                ])),
             ])
             .style(style::row(idx == state.selected_trace, palette))
         })
@@ -139,16 +176,16 @@ fn render_trace_list(
         rows,
         [
             Constraint::Length(1),
-            Constraint::Length(19),
-            Constraint::Length(16),
-            Constraint::Min(20),
+            Constraint::Length(if compact { 8 } else { 19 }),
+            Constraint::Length(if compact { 12 } else { 16 }),
+            Constraint::Min(7),
             Constraint::Length(5),
             Constraint::Length(4),
             Constraint::Length(8),
-            Constraint::Length(10),
+            Constraint::Length(ACTION_WIDTH),
         ],
     )
-    .column_spacing(2)
+    .column_spacing(if compact { 1 } else { 2 })
     .header(
         Row::new(vec![
             Cell::from(""),

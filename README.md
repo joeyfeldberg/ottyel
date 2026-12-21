@@ -105,6 +105,19 @@ export OTEL_EXPORTER_OTLP_PROTOCOL=grpc
 export OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4317
 ```
 
+## Compare requests
+
+Open **Traces** and click **Compare** on a request. Ottyel finds the previous
+request with the same service and root operation. The keyboard shortcut is `c`.
+
+Repeated calls appear on one row. **Show calls** opens the individual calls.
+**Show values** reveals recorded fields for a single call. Use **Back** or
+`Esc` to return.
+
+For a specific baseline, click **Pin** on a request. Then click **Compare** on
+another request, or **Follow** on the pinned row to watch new matching requests.
+A pin lasts until you unpin it or quit. Keyboard shortcuts are in `?`.
+
 ## MCP
 
 `ottyel` can expose the local SQLite dataset over MCP for agents and other

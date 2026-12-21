@@ -1,4 +1,6 @@
 mod chrome;
+pub(crate) mod comparison;
+pub(crate) use state::ComparisonView;
 mod details;
 pub(crate) mod format;
 pub(crate) mod geometry;
@@ -16,8 +18,8 @@ pub use state::{
 };
 pub(crate) use traces::{
     first_llm_trace_index, next_error_trace_index, parent_trace_index, previous_error_trace_index,
-    root_trace_index, selected_trace_span_detail, selected_trace_tree_span, trace_tree_hit,
-    trace_tree_rows, trace_tree_total_lines, visible_trace_tree_len,
+    root_trace_index, selected_trace_span_detail, selected_trace_tree_span, trace_action_at,
+    trace_tree_hit, trace_tree_rows, trace_tree_total_lines, visible_trace_tree_len,
 };
 
 use ratatui::{Frame, layout::Rect, prelude::Style, widgets::Block};
@@ -140,6 +142,14 @@ pub fn sync_detail_scroll(
     cache: &RenderCache,
 ) {
     let body = geometry::body_area(root);
+    if let Some(view) = &mut state.comparison {
+        if state.active_tab == Tab::Traces.index() {
+            comparison::sync_scroll(view, body, Palette::from_theme(state.theme));
+        } else {
+            view.revealed = false;
+            view.scroll = 0;
+        }
+    }
     state.trace_list_scroll = geometry::clamp_window_offset(
         state.trace_list_scroll,
         snapshot.traces.len(),

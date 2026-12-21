@@ -1,9 +1,9 @@
  ◆ ottyel   1 Overview  2 Traces  3 Logs  4 Metrics  5 LLM                                     t 24h   s all services   
 ╭ ▸ Traces ─ 3 traces ─────────────────────────────────────────────────────────────────────────────────────────────────╮
-│    time                 service           root span                                spans  errs  duration             │
-│ ●  2023-11-14 22:13:20  checkout-api      Checkout request                             8     1     1.29s  ██████████ │
-│ ●  2023-11-14 22:13:10  catalog-worker    Sync product catalog                         5     0   842.1ms  ██████▌    │
-│ ●  2023-11-14 22:13:00  llm-gateway       Recommend Add-ons                            4     0   612.4ms  ████▊      │
+│    time                 service           root span                         spans  errs  duration                    │
+│ ●  2023-11-14 22:13:20  checkout-api      Checkout request                      8     1     1.29s   Compare    Pin   │
+│ ●  2023-11-14 22:13:10  catalog-worker    Sync product catalog                  5     0   842.1ms   Compare    Pin   │
+│ ●  2023-11-14 22:13:00  llm-gateway       Recommend Add-ons                     4     0   612.4ms   Compare    Pin   │
 │                                                                                                                      │
 │                                                                                                                      │
 │                                                                                                                      │
@@ -37,4 +37,4 @@
 │                                                                                                                      │
 │                                                                                                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-  TRACES   j/k select  enter open  e next error  / search  : commands  ? help                                           
+ c compare with previous  Enter open trace  b pin  ? help                                                               

@@ -49,6 +49,12 @@ pub(super) fn handle_key(
 
     let move_step = movement_step(modifiers);
 
+    if state.active_tab == Tab::Traces.index()
+        && state.trace_view_mode == TraceViewMode::List
+        && comparison_key(code, modifiers, state, snapshot)
+    {
+        return InputOutcome::None;
+    }
     match code {
         KeyCode::Char(':') => {
             open_command_palette(state);
@@ -192,6 +198,84 @@ pub(super) fn handle_key(
         _ => {}
     }
     InputOutcome::None
+}
+
+fn comparison_key(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    state: &mut UiState,
+    snapshot: &DashboardSnapshot,
+) -> bool {
+    use crate::{compare::Request, ui::ComparisonView};
+    if modifiers.contains(KeyModifiers::CONTROL) && code == KeyCode::Char('c') {
+        return false;
+    }
+    if code == KeyCode::Char('u') {
+        state.baseline = None;
+        state.comparison = None;
+        return true;
+    }
+    if code == KeyCode::Char('a')
+        && let Some(a) = &state.baseline
+    {
+        state.comparison = Some(ComparisonView::new(Request::Follow(a.trace_id.clone())));
+        return true;
+    }
+    if let Some(view) = &mut state.comparison {
+        let step = movement_step(modifiers);
+        match code {
+            KeyCode::Char('j') | KeyCode::Down => crate::ui::comparison::navigate(view, step),
+            KeyCode::Char('k') | KeyCode::Up => crate::ui::comparison::navigate(view, -step),
+            KeyCode::PageDown => crate::ui::comparison::navigate(view, 10),
+            KeyCode::PageUp => crate::ui::comparison::navigate(view, -10),
+            KeyCode::Char('[' | ']') => {
+                if let Some(report) = view.report() {
+                    let target = if code == KeyCode::Char('[') {
+                        &report.older
+                    } else {
+                        &report.newer
+                    };
+                    if let Some(id) = target {
+                        *view = ComparisonView::new(Request::Pair {
+                            baseline: report.a.id.clone(),
+                            selected: id.clone(),
+                        });
+                    }
+                }
+            }
+            KeyCode::Esc | KeyCode::Left => {
+                if !view.back() {
+                    state.comparison = None;
+                }
+            }
+            KeyCode::Enter | KeyCode::Char(' ') => view.expand(),
+            _ => return false,
+        }
+        return true;
+    }
+    let Some(trace) = snapshot.traces.get(state.selected_trace) else {
+        return false;
+    };
+    let pinned = state
+        .baseline
+        .as_ref()
+        .is_some_and(|a| a.trace_id == trace.trace_id);
+    match code {
+        KeyCode::Char('b') => state.baseline = (!pinned).then(|| trace.clone()),
+        KeyCode::Char('c') => {
+            let selected = trace.trace_id.clone();
+            state.comparison = Some(ComparisonView::new(match &state.baseline {
+                None => Request::Previous(selected),
+                Some(_) if pinned => Request::Follow(selected),
+                Some(a) => Request::Pair {
+                    baseline: a.trace_id.clone(),
+                    selected,
+                },
+            }));
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn movement_step(modifiers: KeyModifiers) -> isize {
@@ -398,7 +482,14 @@ fn handle_scroll(
 
     match Tab::ALL[state.active_tab] {
         Tab::Overview => InputOutcome::None,
-        Tab::Traces => handle_trace_scroll(delta, column, row, body, state, snapshot),
+        Tab::Traces => {
+            if let Some(view) = &mut state.comparison {
+                crate::ui::comparison::navigate(view, delta);
+                InputOutcome::None
+            } else {
+                handle_trace_scroll(delta, column, row, body, state, snapshot)
+            }
+        }
         Tab::Logs => handle_logs_scroll(delta, column, row, body, state, snapshot),
         Tab::Metrics => handle_metrics_scroll(delta, column, row, body, state, snapshot),
         Tab::Llm => handle_llm_scroll(delta, column, row, body, state, snapshot),
@@ -412,11 +503,21 @@ fn handle_trace_click(
     state: &mut UiState,
     snapshot: &DashboardSnapshot,
 ) -> InputOutcome {
+    if let Some(view) = &mut state.comparison {
+        if crate::ui::comparison::click(view, body, column, row) {
+            state.comparison = None;
+        }
+        return InputOutcome::None;
+    }
     if state.trace_view_mode == TraceViewMode::List {
         if let Some(index) = table_row_at(body, row, snapshot.traces.len(), state.trace_list_scroll)
         {
             let was_selected = index == state.selected_trace;
             select_trace(index, state);
+            if let Some(key) = crate::ui::trace_action_at(body, column) {
+                comparison_key(KeyCode::Char(key), KeyModifiers::NONE, state, snapshot);
+                return InputOutcome::None;
+            }
             if was_selected {
                 open_selected_trace(state);
                 return InputOutcome::RefreshDetails;
@@ -1235,6 +1336,7 @@ fn execute_palette_action(
             return InputOutcome::RefreshSnapshot;
         }
         PaletteAction::ReturnToTraceList => {
+            state.comparison = None;
             state.active_tab = tab_index(Tab::Traces);
             state.trace_view_mode = TraceViewMode::List;
             state.trace_focus = TraceFocus::TraceList;
@@ -1282,6 +1384,56 @@ mod tests {
     };
 
     #[test]
+    fn manual_pair_and_follow_keep_the_baseline_by_id() {
+        let mut state = UiState {
+            active_tab: Tab::Traces.index(),
+            ..Default::default()
+        };
+        let snapshot = crate::testing::dashboard_snapshot();
+        let key = |state: &mut UiState, code| {
+            super::handle_key(
+                code,
+                KeyModifiers::NONE,
+                Rect::new(0, 0, 120, 40),
+                state,
+                &snapshot,
+            )
+        };
+        use crate::compare::Request;
+        key(&mut state, KeyCode::Char('c'));
+        assert_eq!(
+            state.comparison.as_ref().unwrap().request,
+            Request::Previous(snapshot.traces[0].trace_id.clone())
+        );
+        key(&mut state, KeyCode::Esc);
+        key(&mut state, KeyCode::Char('b'));
+        assert!(state.comparison.is_none());
+        key(&mut state, KeyCode::Down);
+        key(&mut state, KeyCode::Char('c'));
+        assert_eq!(
+            state.comparison.as_ref().unwrap().request,
+            Request::Pair {
+                baseline: snapshot.traces[0].trace_id.clone(),
+                selected: snapshot.traces[1].trace_id.clone()
+            }
+        );
+        key(&mut state, KeyCode::Char('a'));
+        assert_eq!(
+            state.comparison.as_ref().unwrap().request,
+            Request::Follow(snapshot.traces[0].trace_id.clone())
+        );
+        key(&mut state, KeyCode::Esc);
+        key(&mut state, KeyCode::Char('b'));
+        key(&mut state, KeyCode::Char('c'));
+        assert_eq!(
+            state.comparison.as_ref().unwrap().request,
+            Request::Follow(snapshot.traces[1].trace_id.clone())
+        );
+        key(&mut state, KeyCode::Char('u'));
+        assert!(state.baseline.is_none() && state.comparison.is_none());
+    }
+
+    #[test]
     fn shift_s_cycles_llm_sort_mode_in_feed() {
         let mut state = UiState {
             active_tab: Tab::Llm as usize,
@@ -1321,6 +1473,46 @@ mod tests {
         assert_eq!(first, InputOutcome::RefreshDetails);
         assert_eq!(state.llm_sort_mode, LlmSortMode::Cost);
         assert_eq!(second, InputOutcome::RefreshDetails);
+    }
+
+    #[test]
+    fn clicking_compare_or_pin_acts_on_the_clicked_row() {
+        use crate::compare::Request;
+        for width in [80, 120, 236] {
+            let mut state = UiState {
+                active_tab: Tab::Traces.index(),
+                ..Default::default()
+            };
+            let snapshot = crate::testing::dashboard_snapshot();
+            let click = |state: &mut UiState, row, column| {
+                handle_mouse(
+                    MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column,
+                        row,
+                        modifiers: KeyModifiers::empty(),
+                    },
+                    Rect::new(0, 0, width, 30),
+                    state,
+                    &snapshot,
+                );
+            };
+            click(&mut state, 4, width - 12);
+            assert_eq!(
+                state.comparison.as_ref().unwrap().request,
+                Request::Previous(snapshot.traces[1].trace_id.clone())
+            );
+            state.comparison = None;
+            click(&mut state, 4, width - 6);
+            click(&mut state, 3, width - 12);
+            assert_eq!(
+                state.comparison.as_ref().unwrap().request,
+                Request::Pair {
+                    baseline: snapshot.traces[1].trace_id.clone(),
+                    selected: snapshot.traces[0].trace_id.clone()
+                }
+            );
+        }
     }
 
     #[test]

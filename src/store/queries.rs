@@ -38,7 +38,7 @@ impl Store {
         let mut sql = r#"
             SELECT
                 summary.trace_id,
-                MIN(summary.service_name) AS service_name,
+                COALESCE(MAX(CASE WHEN summary.parent_span_id = '' THEN summary.service_name END), MIN(summary.service_name)) AS service_name,
                 COALESCE(MAX(CASE WHEN summary.parent_span_id = '' THEN summary.span_name END), MIN(summary.span_name)) AS root_name,
                 COUNT(*) AS span_count,
                 SUM(CASE WHEN summary.status_code NOT IN ('STATUS_CODE_UNSET', 'STATUS_CODE_OK') THEN 1 ELSE 0 END) AS error_count,
@@ -202,6 +202,55 @@ impl Store {
             .items)
     }
 
+    /// Follow the actual root, independently of list paging, search and error filters.
+    pub(crate) fn matching_trace(
+        &self,
+        root: &SpanDetail,
+        position: crate::compare::Position<'_>,
+    ) -> Result<Option<String>> {
+        use crate::compare::Position;
+        use rusqlite::OptionalExtension;
+        // Use (time, id) so requests with the same start time can still be visited.
+        let lower = if matches!(position, Position::Previous) {
+            i64::MIN
+        } else {
+            root.start_time_unix_nano
+        };
+        let (op, order, start, id) = match position {
+            Position::Previous => (
+                "<",
+                "DESC",
+                root.start_time_unix_nano,
+                root.trace_id.as_str(),
+            ),
+            Position::Latest => ("<=", "DESC", i64::MAX, ""),
+            Position::Older(s) => ("<", "DESC", s.start_time_unix_nano, s.trace_id.as_str()),
+            Position::Newer(s) => (">", "ASC", s.start_time_unix_nano, s.trace_id.as_str()),
+        };
+        let sql = format!(
+            "SELECT trace_id FROM spans
+             WHERE service_name = ?1 AND span_name = ?2 AND parent_span_id = ''
+               AND start_time_unix_nano > ?3 AND trace_id != ?4
+               AND (start_time_unix_nano, trace_id) {op} (?5, ?6)
+             ORDER BY start_time_unix_nano {order}, trace_id {order} LIMIT 1"
+        );
+        self.reader()
+            .query_row(
+                &sql,
+                rusqlite::params![
+                    root.service_name,
+                    root.span_name,
+                    lower,
+                    root.trace_id,
+                    start,
+                    id
+                ],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn trace_detail(&self, trace_id: &str) -> Result<Vec<SpanDetail>> {
         let events_by_span = self.span_events_by_trace(trace_id)?;
         let links_by_span = self.span_links_by_trace(trace_id)?;
@@ -214,7 +263,7 @@ impl Store {
                 resource_attributes_json, attributes_json, llm_json
             FROM spans
             WHERE trace_id = ?1
-            ORDER BY start_time_unix_nano ASC
+            ORDER BY start_time_unix_nano ASC, span_id ASC
             "#,
         )?;
         let rows = stmt.query_map([trace_id], |row| {

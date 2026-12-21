@@ -339,6 +339,56 @@ impl QueryService {
         )
     }
 
+    pub(crate) fn comparison(
+        &self,
+        request: &crate::compare::Request,
+    ) -> Result<crate::compare::Report> {
+        use crate::compare::{Position, Request};
+        let load = |id: &str| -> Result<Vec<crate::domain::SpanDetail>> {
+            let spans = self.trace_detail(id)?;
+            anyhow::ensure!(
+                !spans.is_empty(),
+                "This trace expired. Press Esc and select another request."
+            );
+            Ok(spans)
+        };
+        fn root(spans: &[crate::domain::SpanDetail]) -> Result<&crate::domain::SpanDetail> {
+            let mut roots = spans.iter().filter(|s| s.parent_span_id.is_empty());
+            roots.next().filter(|_|roots.next().is_none()).ok_or_else(||anyhow::anyhow!(
+                "Incomplete trace. To compare manually, press Esc, pin another request and choose this one."
+            ))
+        }
+        let (a, b) = match request {
+            Request::Previous(id) => {
+                let selected = load(id)?;
+                let earlier = self.store.matching_trace(root(&selected)?,Position::Previous)?
+                    .ok_or_else(||anyhow::anyhow!("No earlier request matches this one. Go back, click Pin, then Follow to wait for the next request."))?;
+                (load(&earlier)?, selected)
+            }
+            Request::Follow(id) => {
+                let baseline = load(id)?;
+                let latest = self
+                    .store
+                    .matching_trace(root(&baseline)?, Position::Latest)?;
+                (
+                    baseline,
+                    latest.as_deref().map(load).transpose()?.unwrap_or_default(),
+                )
+            }
+            Request::Pair { baseline, selected } => (load(baseline)?, load(selected)?),
+        };
+        let mut report = crate::compare::compare(&a, &b);
+        if !matches!(request, Request::Previous(_))
+            && let (Ok(base), Ok(current)) = (root(&a), root(&b))
+        {
+            report.older = self.store.matching_trace(base, Position::Older(current))?;
+            if matches!(request, Request::Pair { .. }) {
+                report.newer = self.store.matching_trace(base, Position::Newer(current))?;
+            }
+        }
+        Ok(report)
+    }
+
     pub fn trace_detail(&self, trace_id: &str) -> Result<Vec<crate::domain::SpanDetail>> {
         self.store.trace_detail(trace_id)
     }
