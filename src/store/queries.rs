@@ -251,6 +251,67 @@ impl Store {
             .map_err(Into::into)
     }
 
+    /// Reuse one indexed statement on a single reader for the recent page.
+    /// Don't hydrate events, links, resources or LLM prompt/output projections.
+    pub(crate) fn findings(
+        &self,
+        traces: &[TraceSummary],
+        rules: &crate::findings::Rules,
+    ) -> Result<Vec<crate::findings::Finding>> {
+        let mut remaining = 10_000usize;
+        let mut bytes = 16 * 1024 * 1024usize;
+        let mut requests = Vec::new();
+        {
+            let conn = self.reader();
+            let mut stmt = conn.prepare(
+                "SELECT span_id, parent_span_id, service_name, span_name, span_kind,
+                    status_code, start_time_unix_nano, end_time_unix_nano, duration_ms, attributes_json
+                 FROM spans WHERE trace_id = ?1 LIMIT ?2"
+            )?;
+            'scan: for trace in traces.iter().take(500) {
+                let count = trace.span_count as usize;
+                if count > remaining {
+                    continue;
+                }
+                let mut rows = stmt.query(rusqlite::params![trace.trace_id, count + 1])?;
+                let mut spans = Vec::with_capacity(count);
+                while let Some(row) = rows.next()? {
+                    let raw = row.get_ref(9)?.as_str()?;
+                    let size = raw.len()
+                        + row.get_ref(2)?.as_str()?.len()
+                        + row.get_ref(3)?.as_str()?.len();
+                    if size > bytes {
+                        break 'scan;
+                    }
+                    bytes -= size;
+                    spans.push(SpanDetail {
+                        trace_id: trace.trace_id.clone(),
+                        span_id: row.get(0)?,
+                        parent_span_id: row.get(1)?,
+                        service_name: row.get(2)?,
+                        span_name: row.get(3)?,
+                        span_kind: row.get(4)?,
+                        status_code: row.get(5)?,
+                        start_time_unix_nano: row.get(6)?,
+                        end_time_unix_nano: row.get(7)?,
+                        duration_ms: row.get(8)?,
+                        attributes: serde_json::from_str(raw).unwrap_or_default(),
+                        resource_attributes: Default::default(),
+                        events: Vec::new(),
+                        links: Vec::new(),
+                        llm: None,
+                    });
+                }
+                remaining -= count;
+                // Late arrivals are picked up on the next snapshot, never as a partial group.
+                if spans.len() == count {
+                    requests.push(spans);
+                }
+            }
+        }
+        Ok(crate::findings::detect(&requests, rules))
+    }
+
     pub fn trace_detail(&self, trace_id: &str) -> Result<Vec<SpanDetail>> {
         let events_by_span = self.span_events_by_trace(trace_id)?;
         let links_by_span = self.span_links_by_trace(trace_id)?;

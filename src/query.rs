@@ -190,6 +190,16 @@ impl QueryService {
         Self { store, page_size }
     }
 
+    pub(crate) fn terminal_snapshot(
+        &self,
+        filters: &QueryFilters,
+        rules: &crate::findings::Rules,
+    ) -> Result<(DashboardSnapshot, Vec<crate::findings::Finding>)> {
+        let snapshot = self.snapshot(filters)?;
+        let findings = self.store.findings(&snapshot.traces, rules)?;
+        Ok((snapshot, findings))
+    }
+
     pub fn snapshot(&self, filters: &QueryFilters) -> Result<DashboardSnapshot> {
         let threshold = filters.time_window.threshold_unix_nano();
         let services = self.store.services(threshold)?;

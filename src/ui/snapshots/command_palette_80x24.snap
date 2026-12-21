@@ -13,8 +13,8 @@
 │            │                                                    │            │
 ╰────────────│ enter run  j/k move  esc close                     │────────────╯
 ╭ Slowest tra│                                                    │────────────╮
-│ checkout-ap│                                                    │s  avg cost │
-│ catalog-wor│                                                    │k .0ms 0042 │
+│ checkout-ap│                                                    │lls  tokens │
+│ catalog-wor│                                                    │  1    1.0k │
 │ llm-gateway╰────────────────────────────────────────────────────╯            │
 │                                          ││                                  │
 │                                          ││                                  │

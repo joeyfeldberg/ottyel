@@ -528,6 +528,46 @@ fn metrics(base: u64) -> ExportMetricsServiceRequest {
     }
 }
 
+fn agent_loop(start: u64) -> ExportTraceServiceRequest {
+    let mut trace = Builder::new(301, start);
+    let root = trace.span(
+        None,
+        "agent.run support",
+        SERVER,
+        0,
+        2300,
+        vec![text("openinference.span.kind", "AGENT")],
+        None,
+    );
+    for i in 0..5 {
+        trace.span(
+            Some(root),
+            "chat completion",
+            CLIENT,
+            10 + i * 450,
+            240,
+            vec![
+                text("gen_ai.request.model", "gpt-4.1-mini"),
+                int("gen_ai.usage.input_tokens", 3000 + 2500 * i as i64),
+            ],
+            None,
+        );
+        trace.span(
+            Some(root),
+            "tool lookup_order",
+            INTERNAL,
+            260 + i * 450,
+            170,
+            vec![
+                text("tool.name", "lookup_order"),
+                text("tool.arguments", r#"{"id":"private-order"}"#),
+            ],
+            None,
+        );
+    }
+    trace.export("llm-gateway")
+}
+
 fn seeded_query() -> (tempfile::TempDir, QueryService) {
     let directory = tempdir().unwrap();
     let store = Store::open(&directory.path().join("demo.db"), 24, 100_000).unwrap();
@@ -573,12 +613,18 @@ fn seeded_query() -> (tempfile::TempDir, QueryService) {
             ))
             .unwrap();
     }
+    store
+        .ingest_traces(checkout_comparison(300, base + 41 * 60_000 * MS, 12))
+        .unwrap();
+    store
+        .ingest_traces(agent_loop(base + 40 * 60_000 * MS))
+        .unwrap();
     store.ingest_logs(logs(base)).unwrap();
     store.ingest_metrics(metrics(base)).unwrap();
     (directory, QueryService::new(store, 500))
 }
 
-fn render_screen(snapshot: &DashboardSnapshot, mut state: UiState) -> String {
+fn render_screen(snapshot: &DashboardSnapshot, mut state: UiState) -> ratatui::buffer::Buffer {
     let mut cache = RenderCache::default();
     let root = Rect::new(0, 0, WIDTH, HEIGHT);
     sync_trace_tree_scroll(root, snapshot, &mut state);
@@ -588,23 +634,26 @@ fn render_screen(snapshot: &DashboardSnapshot, mut state: UiState) -> String {
     terminal
         .draw(|frame| render(frame, snapshot, &state, &cache))
         .unwrap();
-    buffer_html(terminal.backend().buffer())
+    terminal.backend().buffer().clone()
 }
 
 #[test]
 #[ignore = "writes README screenshot sources; run explicitly"]
 fn write_readme_screens() {
     let (_directory, query) = seeded_query();
-    let base_state = UiState {
+    let mut base_state = UiState {
         theme: Theme::Ember,
         ..UiState::default()
     };
-    let mut snapshot = query.snapshot(&QueryFilters::default()).unwrap();
+    let (mut snapshot, findings) = query
+        .terminal_snapshot(&QueryFilters::default(), &Default::default())
+        .unwrap();
+    base_state.findings.replace(findings);
 
     let trace_index = snapshot
         .traces
         .iter()
-        .position(|trace| trace.root_name == "POST /checkout" && trace.error_count > 0)
+        .position(|trace| trace.root_name == "POST /checkout" && trace.error_count > 1)
         .expect("the demo has a declined checkout");
     snapshot.selected_trace = query
         .trace_detail(&snapshot.traces[trace_index].trace_id)
@@ -676,16 +725,80 @@ fn write_readme_screens() {
     ];
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/ui-preview/readme");
     fs::create_dir_all(&directory).unwrap();
+    let mut inspection = screens[0].1.clone();
     for (name, state) in screens {
         fs::write(
             directory.join(format!("{name}.html")),
             format!(
                 "<html><body style='margin:0;background:#100c0a'>{}</body></html>",
-                render_screen(&snapshot, state)
+                buffer_html(&render_screen(&snapshot, state))
             ),
         )
         .unwrap();
     }
+    inspection.findings.inspecting = true;
+    inspection.active_tab = Tab::Traces.index();
+    inspection.trace_view_mode = TraceViewMode::Detail;
+    inspection.trace_focus = TraceFocus::TraceTree;
+    inspection.selected_trace_span = 1;
+    snapshot.selected_trace = query
+        .trace_detail(&inspection.findings.current().unwrap().trace_id)
+        .unwrap();
+    fs::write(
+        directory.join("finding.html"),
+        format!(
+            "<html><body style='margin:0;background:#100c0a'>{}</body></html>",
+            buffer_html(&render_screen(&snapshot, inspection))
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn findings_follow_the_filtered_page_and_open_real_span_ids() {
+    let (_directory, query) = seeded_query();
+    let filters = QueryFilters {
+        service: Some("llm-gateway".into()),
+        ..Default::default()
+    };
+    let (snapshot, findings) = query
+        .terminal_snapshot(&filters, &Default::default())
+        .unwrap();
+    assert!(findings.iter().all(|f| f.service == "llm-gateway"));
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|f| f.title == "Possible tool loop")
+            .count(),
+        1
+    );
+    assert!(findings.iter().any(|f| f.title == "Context growth"));
+    let tool = &findings[0];
+    assert_eq!(tool.spans.len(), 5);
+    let detail = query.trace_detail(&tool.trace_id).unwrap();
+    for id in &tool.spans {
+        assert!(
+            detail
+                .iter()
+                .any(|s| s.span_id == *id && s.span_name == "tool lookup_order")
+        );
+    }
+    let mut state = UiState::default();
+    state.findings.replace(findings);
+    let overview = super::snapshot_tests::buffer_text(&render_screen(&snapshot, state.clone()));
+    assert!(overview.contains("Possible tool loop"));
+    assert!(overview.contains("5 calls"));
+    assert!(!overview.contains("private-order"));
+    let mut snapshot = snapshot;
+    snapshot.selected_trace = detail;
+    state.active_tab = Tab::Traces.index();
+    state.trace_focus = TraceFocus::TraceTree;
+    state.trace_view_mode = TraceViewMode::Detail;
+    state.findings.inspecting = true;
+    let trace = super::snapshot_tests::buffer_text(&render_screen(&snapshot, state));
+    assert!(trace.contains("5 highlighted"));
+    assert_eq!(trace.matches('•').count(), 5);
+    assert!(trace.contains("Hypothesis"));
 }
 
 fn checkout_comparison(seed: u64, start: u64, queries: u64) -> ExportTraceServiceRequest {

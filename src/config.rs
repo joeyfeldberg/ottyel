@@ -25,7 +25,7 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum Command {
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     Doctor(DoctorArgs),
     Mcp(McpArgs),
 }
@@ -52,6 +52,9 @@ pub struct ServeArgs {
     pub page_size: usize,
     #[arg(long, value_enum)]
     pub theme: Option<Theme>,
+    /// JSON file of finding thresholds. Use zero to disable an individual rule.
+    #[arg(long)]
+    pub finding_rules: Option<PathBuf>,
     /// Maximum OTLP requests admitted before decode and retained through SQLite outcome.
     #[arg(
         long,
@@ -117,6 +120,7 @@ impl Default for ServeArgs {
             tick_rate_ms: 750,
             page_size: 500,
             theme: None,
+            finding_rules: None,
             max_otlp_in_flight: NonZeroUsize::new(4).unwrap(),
             max_otlp_wire_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),
             max_otlp_decompressed_bytes: NonZeroUsize::new(4 * 1024 * 1024).unwrap(),

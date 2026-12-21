@@ -17,8 +17,20 @@ pub(crate) fn render(
     frame: &mut Frame<'_>,
     area: Rect,
     snapshot: &DashboardSnapshot,
+    findings: &crate::findings::Findings,
     palette: Palette,
 ) {
+    if findings.current().is_some() {
+        let a = super::findings::areas(area);
+        render_tiles(frame, a.tiles, snapshot, palette);
+        render_services(frame, a.services, snapshot, palette);
+        render_attention(frame, a.attention, snapshot, palette);
+        super::findings::render_list(frame, a.findings, findings, palette);
+        let bottom = halves(a.bottom);
+        render_slowest(frame, bottom[0], snapshot, palette);
+        render_llm_usage(frame, bottom[1], snapshot, palette);
+        return;
+    }
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -172,13 +184,14 @@ fn render_services(
             .cmp(&left.1.errors)
             .then(right.1.traces.cmp(&left.1.traces))
     });
+    let compact = area.width < 52;
     let rows: Vec<Row<'static>> = ordered
         .into_iter()
         .map(|(service, mut row)| {
             row.durations.sort_by(f64::total_cmp);
             let p50 = row.durations[row.durations.len() / 2];
             let max = row.durations.last().copied().unwrap_or_default();
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(style::colored(truncate(service, 22), palette.accent)),
                 Cell::from(Line::from(row.traces.to_string()).right_aligned()),
                 Cell::from(
@@ -189,40 +202,47 @@ fn render_services(
                     })
                     .right_aligned(),
                 ),
-                Cell::from(Line::from(format::duration(p50)).right_aligned()),
-                Cell::from(Line::from(format::duration(max)).right_aligned()),
-            ])
+            ];
+            if !compact {
+                cells.push(Cell::from(
+                    Line::from(format::duration(p50)).right_aligned(),
+                ));
+                cells.push(Cell::from(
+                    Line::from(format::duration(max)).right_aligned(),
+                ));
+            }
+            Row::new(cells)
         })
         .collect();
     let empty = rows.is_empty();
+    let mut widths = vec![
+        Constraint::Min(12),
+        Constraint::Length(6),
+        Constraint::Length(6),
+        Constraint::Length(8),
+        Constraint::Length(8),
+    ];
+    let mut header = vec![
+        Cell::from("service"),
+        Cell::from(Line::from("traces").right_aligned()),
+        Cell::from(Line::from("errors").right_aligned()),
+        Cell::from(Line::from("p50").right_aligned()),
+        Cell::from(Line::from("max").right_aligned()),
+    ];
+    if compact {
+        widths.truncate(3);
+        header.truncate(3);
+    }
     frame.render_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Min(14),
-                Constraint::Length(6),
-                Constraint::Length(6),
-                Constraint::Length(8),
-                Constraint::Length(8),
-            ],
-        )
-        .column_spacing(2)
-        .header(
-            Row::new(vec![
-                Cell::from("service"),
-                Cell::from(Line::from("traces").right_aligned()),
-                Cell::from(Line::from("errors").right_aligned()),
-                Cell::from(Line::from("p50").right_aligned()),
-                Cell::from(Line::from("max").right_aligned()),
-            ])
-            .style(style::header_row(palette)),
-        )
-        .block(style::panel_with_context(
-            "Services",
-            &["recent traces".to_string()],
-            false,
-            palette,
-        )),
+        Table::new(rows, widths)
+            .column_spacing(2)
+            .header(Row::new(header).style(style::header_row(palette)))
+            .block(style::panel_with_context(
+                "Services",
+                &["recent traces".to_string()],
+                false,
+                palette,
+            )),
         area,
     );
     if empty {
@@ -375,11 +395,12 @@ fn render_llm_usage(
     snapshot: &DashboardSnapshot,
     palette: Palette,
 ) {
+    let compact = area.width < 48;
     let rows: Vec<Row<'static>> = snapshot
         .llm_model_comparisons
         .iter()
         .map(|model| {
-            Row::new(vec![
+            let mut cells = vec![
                 Cell::from(style::colored(truncate(&model.model, 24), palette.accent)),
                 Cell::from(Line::from(model.call_count.to_string()).right_aligned()),
                 Cell::from(Line::from(format::count(model.total_tokens)).right_aligned()),
@@ -392,33 +413,37 @@ fn render_llm_usage(
                     .right_aligned(),
                 ),
                 Cell::from(Line::from(format::cost(model.cost)).right_aligned()),
-            ])
+            ];
+            if compact {
+                cells.truncate(3);
+            }
+            Row::new(cells)
         })
         .collect();
     let empty = rows.is_empty();
+    let mut widths = vec![
+        Constraint::Min(12),
+        Constraint::Length(5),
+        Constraint::Length(7),
+        Constraint::Length(8),
+        Constraint::Length(8),
+    ];
+    let mut header = vec![
+        Cell::from("model"),
+        Cell::from(Line::from("calls").right_aligned()),
+        Cell::from(Line::from("tokens").right_aligned()),
+        Cell::from(Line::from("avg").right_aligned()),
+        Cell::from(Line::from("cost").right_aligned()),
+    ];
+    if compact {
+        widths.truncate(3);
+        header.truncate(3);
+    }
     frame.render_widget(
-        Table::new(
-            rows,
-            [
-                Constraint::Min(12),
-                Constraint::Length(5),
-                Constraint::Length(7),
-                Constraint::Length(8),
-                Constraint::Length(8),
-            ],
-        )
-        .column_spacing(1)
-        .header(
-            Row::new(vec![
-                Cell::from("model"),
-                Cell::from(Line::from("calls").right_aligned()),
-                Cell::from(Line::from("tokens").right_aligned()),
-                Cell::from(Line::from("avg").right_aligned()),
-                Cell::from(Line::from("cost").right_aligned()),
-            ])
-            .style(style::header_row(palette)),
-        )
-        .block(style::panel("LLM usage", false, palette)),
+        Table::new(rows, widths)
+            .column_spacing(1)
+            .header(Row::new(header).style(style::header_row(palette)))
+            .block(style::panel("LLM usage", false, palette)),
         area,
     );
     if empty {

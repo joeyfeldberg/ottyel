@@ -123,6 +123,14 @@ pub(super) fn handle_key(
         KeyCode::BackTab => {
             state.active_tab = (state.active_tab + Tab::ALL.len() - 1) % Tab::ALL.len();
         }
+        KeyCode::Enter if state.active_tab == Tab::Overview.index() => {
+            return open_finding(state, snapshot);
+        }
+        KeyCode::Char('n' | 'N')
+            if state.active_tab == Tab::Traces.index() && state.findings.inspecting =>
+        {
+            navigate_match(state, snapshot, code == KeyCode::Char('N'));
+        }
         KeyCode::Enter
             if Tab::ALL[state.active_tab] == Tab::Traces
                 && state.trace_view_mode == TraceViewMode::List =>
@@ -361,6 +369,15 @@ pub(super) fn handle_mouse(
 }
 
 pub(super) fn sync_selection(state: &mut UiState, snapshot: &DashboardSnapshot) {
+    if state.findings.inspecting
+        && (state.active_tab != Tab::Traces.index()
+            || state.trace_view_mode != TraceViewMode::Detail
+            || snapshot.selected_trace.is_empty())
+    {
+        state.findings.inspecting = false;
+        state.trace_view_mode = TraceViewMode::List;
+        state.trace_focus = TraceFocus::TraceList;
+    }
     state.selected_trace = state
         .selected_trace
         .min(snapshot.traces.len().saturating_sub(1));
@@ -450,7 +467,15 @@ fn handle_left_click(
     }
 
     match Tab::ALL[state.active_tab] {
-        Tab::Overview => InputOutcome::None,
+        Tab::Overview => {
+            if let Some(index) = crate::ui::findings::hit(body, column, row, &state.findings) {
+                if state.findings.selected == index {
+                    return open_finding(state, snapshot);
+                }
+                state.findings.selected = index;
+            }
+            InputOutcome::None
+        }
         Tab::Traces => handle_trace_click(column, row, body, state, snapshot),
         Tab::Logs => handle_logs_click(column, row, body, state, snapshot),
         Tab::Metrics => handle_metrics_click(column, row, body, state, snapshot),
@@ -481,7 +506,13 @@ fn handle_scroll(
     }
 
     match Tab::ALL[state.active_tab] {
-        Tab::Overview => InputOutcome::None,
+        Tab::Overview => {
+            if crate::ui::geometry::contains(crate::ui::findings::areas(body).findings, column, row)
+            {
+                return move_selection(delta, state, snapshot);
+            }
+            InputOutcome::None
+        }
         Tab::Traces => {
             if let Some(view) = &mut state.comparison {
                 crate::ui::comparison::navigate(view, delta);
@@ -527,8 +558,10 @@ fn handle_trace_click(
         return InputOutcome::None;
     }
 
-    let [tree_area, detail_area] =
-        crate::ui::geometry::trace_detail_sections(body, state.trace_split_pct);
+    let [tree_area, detail_area] = crate::ui::geometry::trace_detail_sections(
+        crate::ui::findings::trace_areas(body, state).0,
+        state.trace_split_pct,
+    );
     if crate::ui::geometry::contains(detail_area, column, row) {
         state.trace_focus = TraceFocus::TraceDetail;
         return InputOutcome::None;
@@ -669,8 +702,10 @@ fn handle_trace_scroll(
         return InputOutcome::None;
     }
 
-    let [tree_area, detail_area] =
-        crate::ui::geometry::trace_detail_sections(body, state.trace_split_pct);
+    let [tree_area, detail_area] = crate::ui::geometry::trace_detail_sections(
+        crate::ui::findings::trace_areas(body, state).0,
+        state.trace_split_pct,
+    );
     if crate::ui::geometry::contains(detail_area, column, row) {
         state.trace_focus = TraceFocus::TraceDetail;
         scroll_detail(delta as i16, state);
@@ -809,7 +844,11 @@ fn select_trace(index: usize, state: &mut UiState) {
 
 fn move_selection(delta: isize, state: &mut UiState, snapshot: &DashboardSnapshot) -> InputOutcome {
     match Tab::ALL[state.active_tab] {
-        Tab::Overview => {}
+        Tab::Overview => move_index(
+            &mut state.findings.selected,
+            state.findings.items.len(),
+            delta,
+        ),
         Tab::Traces => match state.trace_focus {
             TraceFocus::TraceList => {
                 if state.trace_view_mode != TraceViewMode::List {
@@ -1145,6 +1184,55 @@ fn move_focus_right(state: &mut UiState) {
     }
 }
 
+fn open_finding(state: &mut UiState, snapshot: &DashboardSnapshot) -> InputOutcome {
+    let Some(f) = state.findings.current() else {
+        return InputOutcome::None;
+    };
+    let Some(index) = snapshot
+        .traces
+        .iter()
+        .position(|t| t.trace_id == f.trace_id)
+    else {
+        return InputOutcome::None;
+    };
+    state.active_tab = Tab::Traces.index();
+    state.comparison = None;
+    state.collapsed_trace_spans.clear();
+    select_trace(index, state);
+    open_selected_trace(state);
+    state.findings.inspecting = true;
+    InputOutcome::RefreshDetails
+}
+
+fn navigate_match(state: &mut UiState, snapshot: &DashboardSnapshot, reverse: bool) {
+    let Some(f) = state.findings.opened() else {
+        return;
+    };
+    state.collapsed_trace_spans.clear();
+    let rows = crate::ui::trace_tree_rows(&snapshot.selected_trace, &state.collapsed_trace_spans);
+    let ids: std::collections::HashSet<_> = f.spans.iter().collect();
+    let matches: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| ids.contains(&r.span.span_id))
+        .map(|(i, _)| i)
+        .collect();
+    let target = if reverse {
+        matches
+            .iter()
+            .rev()
+            .find(|&&i| i < state.selected_trace_span)
+            .or(matches.last())
+    } else {
+        matches
+            .iter()
+            .find(|&&i| i > state.selected_trace_span)
+            .or(matches.first())
+    };
+    state.trace_focus = TraceFocus::TraceTree;
+    jump_to_trace_row(target.copied(), state);
+}
+
 fn open_selected_trace(state: &mut UiState) {
     state.trace_view_mode = TraceViewMode::Detail;
     state.trace_focus = TraceFocus::TraceTree;
@@ -1155,6 +1243,13 @@ fn open_selected_trace(state: &mut UiState) {
 }
 
 fn go_back(state: &mut UiState) {
+    if state.active_tab == Tab::Traces.index() && state.findings.inspecting {
+        state.findings.inspecting = false;
+        state.active_tab = Tab::Overview.index();
+        state.trace_view_mode = TraceViewMode::List;
+        state.trace_focus = TraceFocus::TraceList;
+        return;
+    }
     match Tab::ALL[state.active_tab] {
         Tab::Overview => {}
         Tab::Traces => match state.trace_view_mode {
@@ -1382,6 +1477,64 @@ mod tests {
             LayoutPreset, LlmFocus, LlmSortMode, PaneFocus, Tab, TraceFocus, TraceViewMode, UiState,
         },
     };
+
+    #[test]
+    fn finding_mouse_keyboard_and_return_navigation() {
+        let mut snapshot = snapshot_with_trace();
+        let mut a = span("a", "root", 12);
+        a.status_code = "STATUS_CODE_ERROR".into();
+        let mut b = span("b", "root", 30);
+        b.status_code = "STATUS_CODE_ERROR".into();
+        b.span_name = a.span_name.clone();
+        let mut c = span("c", "root", 50);
+        c.status_code = "STATUS_CODE_ERROR".into();
+        snapshot.selected_trace = vec![span("root", "", 1), a, b, c];
+        let mut state = UiState::default();
+        state.findings.replace(crate::findings::detect(
+            std::slice::from_ref(&snapshot.selected_trace),
+            &Default::default(),
+        ));
+        let root = Rect::new(0, 0, 120, 40);
+        let key = |state: &mut UiState, code| {
+            super::handle_key(code, KeyModifiers::NONE, root, state, &snapshot)
+        };
+        let area = crate::ui::findings::areas(crate::ui::geometry::body_area(root)).findings;
+        let click = |state: &mut UiState, row| {
+            handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: area.x + 3,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                root,
+                state,
+                &snapshot,
+            )
+        };
+        assert_eq!(click(&mut state, area.y + 3), InputOutcome::None);
+        assert_eq!(state.findings.selected, 1);
+        key(&mut state, KeyCode::Char('k'));
+        assert_eq!(state.findings.selected, 0);
+        assert_eq!(
+            key(&mut state, KeyCode::Enter),
+            InputOutcome::RefreshDetails
+        );
+        assert_eq!(state.active_tab, Tab::Traces.index());
+        assert_eq!(state.trace_view_mode, TraceViewMode::Detail);
+        super::super::focus_span(&mut state, &snapshot, "a");
+        assert_eq!(state.selected_trace_span, 1);
+        key(&mut state, KeyCode::Char('n'));
+        assert_eq!(state.selected_trace_span, 2);
+        key(&mut state, KeyCode::Char('N'));
+        assert_eq!(state.selected_trace_span, 1);
+        key(&mut state, KeyCode::Esc);
+        assert_eq!(state.active_tab, Tab::Overview.index());
+        assert_eq!(
+            click(&mut state, area.bottom() - 2),
+            InputOutcome::RefreshDetails
+        );
+    }
 
     #[test]
     fn manual_pair_and_follow_keep_the_baseline_by_id() {

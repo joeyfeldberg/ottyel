@@ -3,6 +3,7 @@ pub mod commands;
 mod compare;
 pub mod config;
 pub mod domain;
+mod findings;
 pub mod ingest;
 pub mod mcp;
 pub mod preferences;
