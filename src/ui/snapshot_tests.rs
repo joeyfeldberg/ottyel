@@ -269,3 +269,71 @@ pub(super) fn buffer_text(buffer: &Buffer) -> String {
     text.push('\n');
     text
 }
+
+#[test]
+fn snapshot_agent_run_and_prompt_change_navigation() {
+    use super::run::{View, key};
+    use crate::domain::run::project;
+    use crossterm::event::KeyCode;
+    use serde_json::json;
+
+    let root = Rect::new(0, 0, 120, 32);
+    let mut spans = testing::dashboard_snapshot().selected_trace;
+    for (span, kind) in spans
+        .iter_mut()
+        .zip(["AGENT", "RETRIEVER", "TOOL", "LLM", "TOOL"])
+    {
+        span.attributes
+            .insert("openinference.span.kind".into(), json!(kind));
+    }
+    spans[2]
+        .attributes
+        .insert("tool.arguments".into(), json!("private-input"));
+    spans[2].status_code = "ERROR".into();
+    spans[3].attributes.extend([
+        ("llm.prompt_template.name".into(), json!("offers")),
+        ("llm.prompt_template.version".into(), json!("2")),
+        ("llm.input_messages.10.message.role".into(), json!("user")),
+        (
+            "llm.input_messages.10.message.content".into(),
+            json!("Recommend an add-on"),
+        ),
+        ("llm.input_messages.2.message.role".into(), json!("system")),
+        (
+            "llm.input_messages.2.message.content".into(),
+            json!("You are a sales assistant"),
+        ),
+        ("llm.model_name".into(), json!("gpt-4.1-mini")),
+        ("gen_ai.usage.total_tokens".into(), json!(1008)),
+        ("llm.cost.currency".into(), json!("USD")),
+    ]);
+    let mut older = spans.clone();
+    older.remove(1);
+    older[2]
+        .attributes
+        .insert("llm.prompt_template.version".into(), json!("1"));
+    let mut state = UiState {
+        active_tab: Tab::Llm.index(),
+        ..UiState::default()
+    };
+    let mut a = View::new("trace-A".into());
+    a.load(Ok(project(older)), None);
+    state.run = Some(a);
+    key(&mut state, KeyCode::Char('b'), root);
+    let mut b = View::new("trace-B".into());
+    b.load(Ok(project(spans)), state.run_pin.as_ref());
+    state.run = Some(b);
+    key(&mut state, KeyCode::Char('f'), root);
+    assert_eq!(state.run.as_ref().unwrap().selected, 2);
+    assert!(!rendered_screen(80, 24, state.clone()).contains("private-input"));
+    key(&mut state, KeyCode::Enter, root);
+    assert!(rendered_screen(80, 24, state.clone()).contains("private-input"));
+    key(&mut state, KeyCode::Char('d'), root);
+    assert!(!state.run.as_ref().unwrap().revealed);
+    key(&mut state, KeyCode::Left, root);
+    assert_eq!(state.run.as_ref().unwrap().selected, 2);
+    key(&mut state, KeyCode::Right, root);
+    assert_eq!(state.run.as_ref().unwrap().selected, 3);
+    key(&mut state, KeyCode::Enter, root);
+    assert_screen_snapshot("agent_run_120x32", &rendered_screen(120, 32, state));
+}

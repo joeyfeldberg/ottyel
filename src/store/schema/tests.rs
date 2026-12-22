@@ -230,7 +230,7 @@ fn newer_schema_version_is_rejected_before_configuration_or_schema_mutation() {
     conn.execute_batch(
         "CREATE TABLE future_data (value TEXT NOT NULL);\
          INSERT INTO future_data VALUES ('preserve me');\
-         PRAGMA user_version = 4;",
+         PRAGMA user_version = 5;",
     )
     .unwrap();
     let expected_objects = user_schema_objects(&conn);
@@ -241,16 +241,16 @@ fn newer_schema_version_is_rejected_before_configuration_or_schema_mutation() {
     let error = Store::open(&path, 24, 1_000).unwrap_err();
     let message = format!("{error:#}");
     assert!(
-        message.contains("schema version 4"),
+        message.contains("schema version 5"),
         "unexpected error: {message}"
     );
     assert!(
-        message.contains("supported version 3"),
+        message.contains("supported version 4"),
         "unexpected error: {message}"
     );
 
     let conn = Connection::open(path).unwrap();
-    assert_eq!(schema_version(&conn).unwrap(), 4);
+    assert_eq!(schema_version(&conn).unwrap(), 5);
     assert_eq!(user_schema_objects(&conn), expected_objects);
     assert_eq!(pragma_i64(&conn, "schema_version"), expected_cookie);
     assert_eq!(pragma_string(&conn, "journal_mode"), expected_mode);
@@ -345,6 +345,7 @@ fn validation_failure_after_version_write_rolls_back_ddl_and_version() {
         to_version: 1,
         name: "forced validation failure",
         sql: "CREATE TABLE migration_probe (value TEXT NOT NULL);",
+        backfill: None,
         validate: fail_after_version_write,
     };
 
@@ -475,6 +476,8 @@ fn user_schema_objects(conn: &Connection) -> Vec<(String, String, String)> {
 
 fn expected_latest_objects() -> Vec<(String, String, String)> {
     let mut objects = vec![
+        ("table", "run_keys", "run_keys"),
+        ("index", "idx_run_relation", "run_keys"),
         ("table", "spans", "spans"),
         ("table", "span_events", "span_events"),
         ("table", "span_links", "span_links"),
@@ -669,4 +672,41 @@ fn v2_upgrade_drops_orphans_then_enforces_and_cascades_composite_keys() {
         "foreign keys must reject an event without its span"
     );
     assert_eq!(cascaded, 0);
+}
+
+#[test]
+fn v3_upgrade_backfills_run_keys_and_retains_raw_tool_data() {
+    let tempdir = tempdir().unwrap();
+    let path = tempdir.path().join("ottyel.db");
+    let mut conn = Connection::open(&path).unwrap();
+    for migration in &MIGRATIONS[..3] {
+        apply_migration(&mut conn, migration).unwrap();
+    }
+    conn.execute_batch(r#"
+        INSERT INTO spans VALUES
+        ('a','1','','svc','chat','CLIENT','OK',10,20,0.01,'{}',
+         '{"gen_ai.operation.name":"chat","session.id":"s","gen_ai.usage.total_tokens":11}',NULL),
+        ('b','1','','svc','lookup','CLIENT','OK',30,40,0.01,'{}',
+         '{"openinference.span.kind":"TOOL","session.id":"s","tool.arguments":"secret"}','{"operation":"TOOL"}');
+        INSERT INTO llm_spans(trace_id,span_id,service_name,provider,model,operation,status,raw_json)
+        VALUES ('b','1','svc','unknown','unknown','TOOL','OK','{}');"#).unwrap();
+    drop(conn);
+    let store = Store::open(&path, 24, 1000).unwrap();
+    assert!(tempdir.path().join("ottyel.db.v3-backup").exists());
+    assert_eq!(
+        store.recent_llm(None, 5, None, None).unwrap()[0].trace_id,
+        "a"
+    );
+    assert_eq!(store.counts(None).unwrap().4, 1);
+    let run = store.agent_run("a").unwrap();
+    assert_eq!(run.tokens, "11");
+    assert_eq!(run.steps[1].input[0].1, "secret");
+    assert!(store.trace_detail("b").unwrap()[0].llm.is_none());
+    store
+        .execute_write_for_test(|conn| {
+            conn.execute("DELETE FROM spans WHERE trace_id='b'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(store.agent_run("a").unwrap().steps.len(), 1);
 }

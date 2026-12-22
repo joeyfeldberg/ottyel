@@ -46,7 +46,7 @@ pub(super) fn tokens(s: &SpanDetail) -> Option<u64> {
     .and_then(number)
     .or_else(|| s.llm.as_ref()?.input_tokens)
 }
-pub(super) fn retry_count(s: &SpanDetail) -> Option<usize> {
+pub(crate) fn retry_count(s: &SpanDetail) -> Option<usize> {
     let n = value(
         s,
         &[
@@ -63,7 +63,7 @@ pub(super) fn retry_count(s: &SpanDetail) -> Option<usize> {
 pub(super) fn ok(s: &SpanDetail) -> bool {
     matches!(s.status_code.as_str(), "OK" | "STATUS_CODE_OK")
 }
-pub(super) fn failed(s: &SpanDetail) -> bool {
+pub(crate) fn failed(s: &SpanDetail) -> bool {
     matches!(s.status_code.as_str(), "ERROR" | "STATUS_CODE_ERROR")
 }
 pub(super) fn is_agent(s: &SpanDetail) -> bool {

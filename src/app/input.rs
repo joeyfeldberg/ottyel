@@ -47,6 +47,39 @@ pub(super) fn handle_key(
         return handle_search_key(code, state);
     }
 
+    if state.run.is_some() {
+        if code == KeyCode::Char('q')
+            || (code == KeyCode::Char('c') && modifiers.contains(KeyModifiers::CONTROL))
+        {
+            return InputOutcome::Quit;
+        }
+        crate::ui::run::key(state, code, root);
+        return InputOutcome::None;
+    }
+    if state.active_tab == Tab::Traces.index()
+        && code == KeyCode::Char('R')
+        && let Some(report) = state.comparison.as_ref().and_then(|v| v.report())
+        && let Some(b) = &report.b
+    {
+        let mut view = crate::ui::run::View::new(b.id.clone());
+        view.pair = Some(report.a.id.clone());
+        state.run = Some(view);
+        return InputOutcome::None;
+    }
+    let trace = match (Tab::ALL[state.active_tab], code) {
+        (Tab::Llm, KeyCode::Enter | KeyCode::Char('R')) => {
+            snapshot.llm.get(state.selected_llm).map(|s| &s.trace_id)
+        }
+        (Tab::Traces, KeyCode::Char('R')) if state.comparison.is_none() => snapshot
+            .traces
+            .get(state.selected_trace)
+            .map(|t| &t.trace_id),
+        _ => None,
+    };
+    if let Some(trace) = trace {
+        state.run = Some(crate::ui::run::View::new(trace.clone()));
+        return InputOutcome::None;
+    }
     let move_step = movement_step(modifiers);
 
     if state.active_tab == Tab::Traces.index()
@@ -350,6 +383,14 @@ pub(super) fn handle_mouse(
     state: &mut UiState,
     snapshot: &DashboardSnapshot,
 ) -> InputOutcome {
+    if state.run.is_some() {
+        match event.kind {
+            MouseEventKind::ScrollDown => crate::ui::run::key(state, KeyCode::Char('J'), root),
+            MouseEventKind::ScrollUp => crate::ui::run::key(state, KeyCode::Char('K'), root),
+            _ => {}
+        }
+        return InputOutcome::None;
+    }
     if state.show_command_palette || state.show_help || state.search_mode || state.log_search_mode {
         return InputOutcome::None;
     }
@@ -1477,6 +1518,61 @@ mod tests {
             LayoutPreset, LlmFocus, LlmSortMode, PaneFocus, Tab, TraceFocus, TraceViewMode, UiState,
         },
     };
+
+    #[test]
+    fn playback_keyboard_opens_calls_and_compared_traces_and_jumps_to_issues() {
+        let snapshot = crate::testing::dashboard_snapshot();
+        let mut state = UiState {
+            active_tab: Tab::Llm.index(),
+            ..UiState::default()
+        };
+        let key = |state: &mut UiState, code| {
+            super::handle_key(
+                code,
+                KeyModifiers::NONE,
+                Rect::new(0, 0, 80, 24),
+                state,
+                &snapshot,
+            )
+        };
+        key(&mut state, KeyCode::Enter);
+        let view = state.run.as_mut().unwrap();
+        assert_eq!(view.trace, snapshot.llm[0].trace_id);
+        let mut spans = snapshot.selected_trace.clone();
+        for s in &mut spans {
+            s.attributes
+                .insert("openinference.span.kind".into(), "TOOL".into());
+            s.llm = None;
+        }
+        spans[1].status_code = "ERROR".into();
+        spans[2].attributes.insert("retry.count".into(), 1.into());
+        spans[3]
+            .attributes
+            .insert("gen_ai.fallback".into(), true.into());
+        view.load(Ok(crate::domain::run::project(spans)), None);
+        for (ch, i) in [('f', 1), ('r', 2), ('m', 3), ('N', 2), ('n', 3)] {
+            key(&mut state, KeyCode::Char(ch));
+            assert_eq!(state.run.as_ref().unwrap().selected, i);
+        }
+        key(&mut state, KeyCode::Esc);
+        assert!(state.run.is_none());
+        state.active_tab = Tab::Traces.index();
+        let mut right = snapshot.selected_trace.clone();
+        for s in &mut right {
+            s.trace_id = "other".into();
+        }
+        let mut comparison =
+            crate::ui::ComparisonView::new(crate::compare::Request::Previous("other".into()));
+        comparison.update(Ok(crate::compare::compare(
+            &snapshot.selected_trace,
+            &right,
+        )));
+        state.comparison = Some(comparison);
+        key(&mut state, KeyCode::Char('R'));
+        let view = state.run.unwrap();
+        assert_eq!(view.pair.as_ref(), Some(&snapshot.traces[0].trace_id));
+        assert_eq!(view.trace, "other");
+    }
 
     #[test]
     fn finding_mouse_keyboard_and_return_navigation() {

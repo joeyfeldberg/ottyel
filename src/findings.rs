@@ -1,6 +1,7 @@
 //! Local evidence only. Group keys may contain inputs, but never leave this module.
 //! Each refresh builds a replacement list in newest-request-first order.
 mod group;
+pub(crate) use group::{failed, retry_count};
 #[cfg(test)]
 mod tests;
 

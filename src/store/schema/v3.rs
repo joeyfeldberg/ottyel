@@ -231,7 +231,14 @@ const LLM_SPANS: TableDefinition = TableDefinition {
 };
 
 pub(super) fn validate_strict(conn: &Connection) -> Result<()> {
-    let tables = [
+    validate_with(conn, &[], &[])
+}
+pub(super) fn validate_with(
+    conn: &Connection,
+    extra_tables: &[TableDefinition],
+    extra_indexes: &[IndexDefinition],
+) -> Result<()> {
+    let mut tables = vec![
         &SPANS,
         &SPAN_EVENTS,
         &SPAN_LINKS,
@@ -254,5 +261,7 @@ pub(super) fn validate_strict(conn: &Connection) -> Result<()> {
     .map(v1::index_named)
     .collect();
     indexes.extend(v2::INDEXES);
+    tables.extend(extra_tables);
+    indexes.extend(extra_indexes);
     v1::validate_exact(conn, &tables, &indexes)
 }

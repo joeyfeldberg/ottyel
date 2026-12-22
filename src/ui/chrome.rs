@@ -315,6 +315,9 @@ fn compact_rate(rate: f64) -> String {
 }
 
 pub(crate) fn footer_text(state: &UiState) -> String {
+    if state.run.is_some() {
+        return "j/k step | n issue | Enter bodies | b pin | d change | ? help | Esc back".into();
+    }
     if state.show_command_palette {
         return "palette: type filter | enter run | j/k move | esc close".to_string();
     }
@@ -349,13 +352,13 @@ pub(crate) fn footer_text(state: &UiState) -> String {
                 } else {
                     "show values"
                 };
-                format!("↑/↓ select | Enter {action} | Esc back | ? help")
+                format!("↑/↓ select | Enter {action} | R agent runs | Esc back | ? help")
             } else {
                 "Esc back to traces".into()
             }
         }
         Tab::Traces if state.findings.inspecting => {
-            "finding: n/N matches | j/k move | L logs | esc overview | ? help".into()
+            "finding: n/N matches | j/k move | R agent run | L logs | esc overview | ? help".into()
         }
         Tab::Traces => match state.trace_focus {
             TraceFocus::TraceList if state.baseline.is_some() => {
@@ -365,11 +368,11 @@ pub(crate) fn footer_text(state: &UiState) -> String {
                 "c compare with previous | Enter open trace | b pin | ? help".into()
             }
             TraceFocus::TraceTree => {
-                "trace: j/k move | l span detail | L logs | e next error | esc back | ? help"
+                "trace: j/k move | l span detail | L logs | R agent run | esc back | ? help"
                     .to_string()
             }
             TraceFocus::TraceDetail => {
-                "span: j/k scroll | h tree | L logs | esc back | ? help".to_string()
+                "span: j/k scroll | h tree | L logs | R agent run | esc back | ? help".to_string()
             }
         },
         Tab::Logs => {
@@ -393,12 +396,12 @@ pub(crate) fn footer_text(state: &UiState) -> String {
             }
         }
         Tab::Llm => match state.llm_focus {
-            LlmFocus::Feed => "llm: j/k move | l detail | : commands | ? help".to_string(),
+            LlmFocus::Feed => "llm: j/k move | Enter run | l detail | : commands | ? help".to_string(),
             LlmFocus::Detail => {
-                "llm call: j/k scroll | l timeline | i prompt | o output | esc back | ? help"
+                "llm call: Enter run | j/k scroll | l timeline | i prompt | o output | esc back | ? help"
                     .to_string()
             }
-            LlmFocus::Timeline => "timeline: j/k scroll | h call | esc back | ? help".to_string(),
+            LlmFocus::Timeline => "timeline: Enter run | j/k scroll | h call | esc back | ? help".to_string(),
         },
     }
 }
@@ -441,6 +444,7 @@ pub(crate) fn help_lines(state: &UiState) -> Vec<Line<'static>> {
         let mut lines = vec![
             Line::raw("  ↑ / ↓     select a change or scroll values"),
             Line::raw("  Enter     open the highlighted action"),
+            Line::raw("  R         compare agent runs for this pair"),
             Line::raw("  Esc       go back"),
             Line::raw(""),
             Line::raw("To choose your own pair, return to Traces."),
@@ -487,6 +491,7 @@ pub(crate) fn help_lines(state: &UiState) -> Vec<Line<'static>> {
                 lines.push(Line::raw("trace list"));
                 lines.push(Line::raw("  j / k            move traces"));
                 lines.push(Line::raw("  enter            open selected trace"));
+                lines.push(Line::raw("  R                inspect recorded agent run"));
                 lines.push(Line::raw(
                     "  c                compare with previous or pinned request",
                 ));
@@ -565,6 +570,7 @@ pub(crate) fn help_lines(state: &UiState) -> Vec<Line<'static>> {
         Tab::Llm => match state.llm_focus {
             LlmFocus::Feed => {
                 lines.push(Line::raw("llm inspector"));
+                lines.push(Line::raw("  Enter            inspect recorded agent run"));
                 lines.push(Line::raw("  j / k            move normalized llm spans"));
                 lines.push(Line::raw(
                     "  S                cycle sort: time/tokens/cost/latency",

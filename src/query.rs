@@ -403,6 +403,10 @@ impl QueryService {
         self.store.trace_detail(trace_id)
     }
 
+    pub(crate) fn agent_run(&self, trace_id: &str) -> Result<crate::domain::run::Run> {
+        self.store.agent_run(trace_id)
+    }
+
     pub fn llm_timeline(
         &self,
         trace_id: &str,
