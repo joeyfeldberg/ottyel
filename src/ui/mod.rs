@@ -28,26 +28,7 @@ use ratatui::{Frame, layout::Rect, prelude::Style, widgets::Block};
 
 use crate::domain::DashboardSnapshot;
 
-#[derive(Debug, Default)]
-pub struct RenderCache {
-    trace_detail: details::TraceDetailLinesCache,
-    log_detail: details::LogDetailLinesCache,
-    metric_detail: details::MetricDetailLinesCache,
-    llm_detail: details::LlmDetailLinesCache,
-}
-
-pub fn sync_render_cache(snapshot: &DashboardSnapshot, state: &UiState, cache: &mut RenderCache) {
-    let palette = Palette::from_theme(state.theme);
-    if Tab::ALL[state.active_tab] == Tab::Traces && state.trace_view_mode == TraceViewMode::Detail {
-        details::sync_trace_detail_lines_cache(snapshot, state, palette, &mut cache.trace_detail);
-    } else if Tab::ALL[state.active_tab] == Tab::Logs {
-        details::sync_log_detail_lines_cache(snapshot, state, palette, &mut cache.log_detail);
-    } else if Tab::ALL[state.active_tab] == Tab::Metrics {
-        details::sync_metric_detail_lines_cache(snapshot, state, palette, &mut cache.metric_detail);
-    } else if Tab::ALL[state.active_tab] == Tab::Llm {
-        details::sync_llm_detail_lines_cache(snapshot, state, palette, &mut cache.llm_detail);
-    }
-}
+pub use details::{RenderCache, sync_render_cache};
 
 pub fn render(
     frame: &mut Frame<'_>,
@@ -72,36 +53,16 @@ pub fn render(
     }
     match Tab::ALL[state.active_tab] {
         Tab::Overview => overview::render(frame, body, snapshot, &state.findings, palette),
-        Tab::Traces => traces::render(
-            frame,
-            body,
-            snapshot,
-            state,
-            details::cached_trace_detail_lines(&cache.trace_detail),
-            palette,
-        ),
-        Tab::Logs => panes::render_logs(
-            frame,
-            body,
-            snapshot,
-            state,
-            details::cached_log_detail_lines(&cache.log_detail),
-            palette,
-        ),
-        Tab::Metrics => panes::render_metrics(
-            frame,
-            body,
-            snapshot,
-            state,
-            details::cached_metric_detail_lines(&cache.metric_detail),
-            palette,
-        ),
+        Tab::Traces => traces::render(frame, body, snapshot, state, &cache.detail, palette),
+        Tab::Logs => panes::render_logs(frame, body, snapshot, state, &cache.detail, palette),
+        Tab::Metrics => panes::render_metrics(frame, body, snapshot, state, &cache.detail, palette),
         Tab::Llm => panes::render_llm(
             frame,
             body,
             snapshot,
             state,
-            details::cached_llm_detail_lines(&cache.llm_detail),
+            &cache.detail,
+            &cache.timeline,
             palette,
         ),
     }
@@ -215,52 +176,49 @@ pub fn sync_detail_scroll(
         );
     }
 
-    if Tab::ALL[state.active_tab] == Tab::Traces && state.trace_view_mode == TraceViewMode::Detail {
-        state.trace_detail_scroll = geometry::clamp_scroll(
-            state.trace_detail_scroll,
-            details::cached_trace_detail_lines(&cache.trace_detail).len(),
-            geometry::detail_viewport_height(geometry::trace_detail_area(
-                body,
-                state.trace_split_pct,
-            )),
-        );
-    } else {
+    let tab = Tab::ALL[state.active_tab];
+    if tab != Tab::Traces || state.trace_view_mode != TraceViewMode::Detail {
         state.trace_detail_scroll = 0;
     }
+    match tab {
+        Tab::Traces if state.trace_view_mode == TraceViewMode::Detail => {
+            let (trace_area, _) = findings::trace_areas(body, state);
+            clamp_detail_scroll(
+                &mut state.trace_detail_scroll,
+                &cache.detail,
+                geometry::trace_detail_area(trace_area, state.trace_split_pct),
+            );
+        }
+        Tab::Logs => clamp_detail_scroll(
+            &mut state.log_detail_scroll,
+            &cache.detail,
+            geometry::log_detail_area(body, state.log_split_pct),
+        ),
+        Tab::Metrics => clamp_detail_scroll(
+            &mut state.metric_detail_scroll,
+            &cache.detail,
+            geometry::metric_right_sections(metric_right)[1],
+        ),
+        Tab::Llm => {
+            let [call, timeline] =
+                geometry::llm_detail_sections(geometry::llm_detail_area(body, state.llm_split_pct));
+            clamp_detail_scroll(&mut state.llm_detail_scroll, &cache.detail, call);
+            clamp_detail_scroll(&mut state.llm_timeline_scroll, &cache.timeline, timeline);
+        }
+        Tab::Traces | Tab::Overview => {}
+    }
+}
 
-    if Tab::ALL[state.active_tab] == Tab::Logs {
-        state.log_detail_scroll = geometry::clamp_scroll(
-            state.log_detail_scroll,
-            details::cached_log_detail_lines(&cache.log_detail).len(),
-            geometry::detail_viewport_height(geometry::log_detail_area(body, state.log_split_pct)),
-        );
+fn clamp_detail_scroll(scroll: &mut u16, paragraph: &ratatui::widgets::Paragraph<'_>, area: Rect) {
+    if *scroll == 0 {
+        return;
     }
-    if Tab::ALL[state.active_tab] == Tab::Metrics {
-        state.metric_detail_scroll = geometry::clamp_scroll(
-            state.metric_detail_scroll,
-            details::cached_metric_detail_lines(&cache.metric_detail).len(),
-            geometry::detail_viewport_height(geometry::metric_right_sections(metric_right)[1]),
-        );
-    }
-    if Tab::ALL[state.active_tab] == Tab::Llm {
-        let llm_detail_sections =
-            geometry::llm_detail_sections(geometry::llm_detail_area(body, state.llm_split_pct));
-        let llm_detail_lines = details::cached_llm_detail_lines(&cache.llm_detail);
-        state.llm_detail_scroll = geometry::clamp_scroll(
-            state.llm_detail_scroll,
-            details::wrapped_line_count(
-                llm_detail_lines,
-                geometry::detail_viewport_width(llm_detail_sections[0]),
-            ),
-            geometry::detail_viewport_height(llm_detail_sections[0]),
-        );
-        state.llm_timeline_scroll = geometry::clamp_scroll(
-            state.llm_timeline_scroll,
-            details::llm_timeline_panel_lines(snapshot, state, Palette::from_theme(state.theme))
-                .len(),
-            geometry::detail_viewport_height(llm_detail_sections[1]),
-        );
-    }
+    let width = geometry::detail_viewport_width(area) as u16;
+    *scroll = geometry::clamp_scroll(
+        *scroll,
+        paragraph.line_count(width),
+        geometry::detail_viewport_height(area),
+    );
 }
 
 #[cfg(test)]

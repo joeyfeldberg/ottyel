@@ -21,7 +21,7 @@ use tokio::{
 
 use crate::{
     config::{Cli, Command, DoctorArgs, McpArgs, ServeArgs},
-    domain::{DashboardSnapshot, LlmTimelineItem, SpanDetail, TraceSummary},
+    domain::{DashboardSnapshot, LlmTimelineItem},
     ingest::stats::IngestProbe,
     preferences::UserPreferences,
     query::{QueryFilters, QueryService},
@@ -37,18 +37,6 @@ const RENDER_FRAME_MS: u64 = 16;
 const MIN_SNAPSHOT_REFRESH_MS: u64 = 3_000;
 const INGEST_HEALTH_SAMPLE_MS: u64 = 1_000;
 
-#[derive(Debug, Default)]
-struct TraceDetailCache {
-    key: Option<TraceDetailCacheKey>,
-    spans: Vec<SpanDetail>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct TraceDetailCacheKey {
-    trace: TraceSummary,
-    filters: QueryFilters,
-}
-
 #[derive(Debug)]
 struct SnapshotRefreshResult {
     request_id: u64,
@@ -57,36 +45,29 @@ struct SnapshotRefreshResult {
 }
 
 #[derive(Debug, Default)]
-struct LlmTimelineCache {
-    key: Option<LlmTimelineCacheKey>,
-    items: Vec<LlmTimelineItem>,
+struct TimelineLoader {
+    in_flight: bool,
+    displayed: Option<LlmSpanKey>,
+    refresh: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
-struct LlmTimelineCacheKey {
+struct LlmSpanKey {
     trace_id: String,
     span_id: String,
-}
-
-#[derive(Debug, Default)]
-struct LlmTimelineRefreshState {
-    in_flight: Option<LlmTimelineCacheKey>,
-    desired: Option<LlmTimelineCacheKey>,
 }
 
 #[derive(Debug)]
 struct LlmTimelineRefreshResult {
-    trace_id: String,
-    span_id: String,
+    key: LlmSpanKey,
     timeline: Result<Vec<LlmTimelineItem>>,
 }
 
-struct TerminalEventContext<'a> {
+struct DashboardContext<'a> {
     query: &'a QueryService,
     state: &'a mut UiState,
     snapshot: &'a mut DashboardSnapshot,
-    trace_detail_cache: &'a mut TraceDetailCache,
-    llm_timeline_cache: &'a LlmTimelineCache,
+    timeline_loader: &'a mut TimelineLoader,
     trace_paging: &'a mut TraceListPager,
     trace_page_tx: &'a mpsc::UnboundedSender<TracePageRefreshResult>,
 }
@@ -219,18 +200,10 @@ async fn terminal_loop(
     .context("initial snapshot task failed")??;
     state.findings.replace(findings);
     let mut render_cache = RenderCache::default();
-    let mut trace_detail_cache = TraceDetailCache::default();
     let mut trace_paging = TraceListPager::default();
-    let mut llm_timeline_cache = LlmTimelineCache::default();
-    let mut llm_timeline_refresh = LlmTimelineRefreshState::default();
+    let mut timeline_loader = TimelineLoader::default();
     let mut saved_preferences = UserPreferences::from_state(&state);
-    refresh_detail_state(
-        query,
-        &mut state,
-        &mut snapshot,
-        &mut trace_detail_cache,
-        &llm_timeline_cache,
-    )?;
+    refresh_detail_state(query, &mut state, &mut snapshot)?;
     let (refresh_tx, mut refresh_rx) = mpsc::unbounded_channel();
     let (trace_page_tx, mut trace_page_rx) = mpsc::unbounded_channel();
     let (llm_refresh_tx, mut llm_refresh_rx) = mpsc::unbounded_channel();
@@ -259,20 +232,15 @@ async fn terminal_loop(
                 &snapshot,
                 &mut state,
             );
+            if let Some(key) = timeline_loader.begin(&state, &mut snapshot) {
+                spawn_llm_timeline_refresh(query.clone(), key, llm_refresh_tx.clone());
+            }
             crate::ui::sync_render_cache(&snapshot, &state, &mut render_cache);
             crate::ui::sync_detail_scroll(
                 ratatui::layout::Rect::new(0, 0, size.width, size.height),
                 &snapshot,
                 &mut state,
                 &render_cache,
-            );
-            drive_llm_timeline_refresh(
-                query,
-                &state,
-                &mut snapshot,
-                &mut llm_timeline_cache,
-                &mut llm_timeline_refresh,
-                &llm_refresh_tx,
             );
             terminal.draw(|frame| crate::ui::render(frame, &snapshot, &state, &render_cache))?;
             needs_redraw = false;
@@ -345,6 +313,7 @@ async fn terminal_loop(
                     query.clone(),
                     input::filters(&state, &snapshot.services),
                     rules.clone(),
+                    visible_trace_id(&state, &snapshot).map(str::to_owned),
                     next_refresh_request_id,
                     refresh_tx.clone(),
                 );
@@ -353,33 +322,21 @@ async fn terminal_loop(
                 if result.request_id == next_refresh_request_id {
                     refresh_in_flight = false;
                     let current_filters = input::filters(&state, &snapshot.services);
-                    let result_filters = result.filters.clone();
+                    let result_filters = result.filters;
                     if current_filters == result_filters {
-                        let trace_anchor = trace_paging::TraceListAnchor::capture(&snapshot, &state);
-                        let selected_llm_span_id = selected_llm_span_id(&snapshot, &state);
                         let selected_span = state.findings.opened().and_then(|_| {
-                            crate::ui::selected_trace_span_detail(&snapshot, &state).map(|s| s.span_id)
+                            crate::ui::selected_trace_span_detail(&snapshot, &state).map(|s| s.span_id.clone())
                         });
                         let (next, findings) = result.snapshot?;
-                        snapshot = next;
                         state.findings.replace(findings);
-                        restore_selected_llm_span(&snapshot, &mut state, selected_llm_span_id);
-                        trace_paging::sync_first_page_for_filters(
+                        DashboardContext {
                             query,
-                            &mut state,
-                            &mut snapshot,
-                            &mut trace_paging,
-                            &trace_page_tx,
-                            result_filters,
-                            trace_anchor,
-                        )?;
-                        refresh_detail_state(
-                            query,
-                            &mut state,
-                            &mut snapshot,
-                            &mut trace_detail_cache,
-                            &llm_timeline_cache,
-                        )?;
+                            state: &mut state,
+                            snapshot: &mut snapshot,
+                            timeline_loader: &mut timeline_loader,
+                            trace_paging: &mut trace_paging,
+                            trace_page_tx: &trace_page_tx,
+                        }.replace_snapshot(next, result_filters)?;
                         if let Some(id) = selected_span && state.findings.inspecting {
                             focus_span(&mut state, &snapshot, &id);
                         }
@@ -398,15 +355,7 @@ async fn terminal_loop(
                 }
             }
             Some(result) = llm_refresh_rx.recv() => {
-                apply_llm_timeline_refresh_result(
-                    result,
-                    &state,
-                    &mut snapshot,
-                    &mut llm_timeline_cache,
-                    &mut llm_timeline_refresh,
-                    query,
-                    &llm_refresh_tx,
-                );
+                timeline_loader.finish(result, &state, &mut snapshot);
                 needs_redraw = true;
             }
             maybe_event = events.next() => {
@@ -417,12 +366,11 @@ async fn terminal_loop(
                         let update = handle_terminal_event(
                             event,
                             ratatui::layout::Rect::new(0, 0, size.width, size.height),
-                            &mut TerminalEventContext {
+                            &mut DashboardContext {
                                 query,
                                 state: &mut state,
                                 snapshot: &mut snapshot,
-                                trace_detail_cache: &mut trace_detail_cache,
-                                llm_timeline_cache: &llm_timeline_cache,
+                                timeline_loader: &mut timeline_loader,
                                 trace_paging: &mut trace_paging,
                                 trace_page_tx: &trace_page_tx,
                             },
@@ -452,57 +400,29 @@ async fn terminal_loop(
 fn handle_terminal_event(
     event: Event,
     root: ratatui::layout::Rect,
-    context: &mut TerminalEventContext<'_>,
+    context: &mut DashboardContext<'_>,
 ) -> Result<TerminalEventUpdate> {
-    match event {
-        Event::Key(key) if key.kind == KeyEventKind::Press => {
-            let before = context.state.clone();
-            let outcome = input::handle_key(
+    let (before, outcome, is_wheel) = match event {
+        Event::Key(key) if key.kind == KeyEventKind::Press => (
+            context.state.clone(),
+            input::handle_key(
                 key.code,
                 key.modifiers,
                 root,
                 context.state,
                 context.snapshot,
-            );
-            if matches!(outcome, InputOutcome::Quit) {
-                return Ok(TerminalEventUpdate {
-                    quit: true,
-                    ..TerminalEventUpdate::default()
-                });
-            }
-            let changed = context.apply_input_outcome(outcome)? || before != *context.state;
-            if changed {
-                return Ok(TerminalEventUpdate {
-                    needs_redraw: true,
-                    render_ready: true,
-                    persist_preferences: true,
-                    ..TerminalEventUpdate::default()
-                });
-            }
-        }
-        Event::Mouse(mouse) => {
-            let is_wheel = matches!(
+            ),
+            false,
+        ),
+        Event::Mouse(mouse) => (
+            context.state.clone(),
+            input::handle_mouse(mouse, root, context.state, context.snapshot),
+            matches!(
                 mouse.kind,
                 crossterm::event::MouseEventKind::ScrollDown
                     | crossterm::event::MouseEventKind::ScrollUp
-            );
-            let before = context.state.clone();
-            let outcome = input::handle_mouse(mouse, root, context.state, context.snapshot);
-            let refresh_changed = if matches!(outcome, InputOutcome::None) {
-                false
-            } else {
-                context.apply_input_outcome(outcome)?
-            };
-            let changed = refresh_changed || before != *context.state;
-            if changed {
-                return Ok(TerminalEventUpdate {
-                    needs_redraw: true,
-                    render_ready: !is_wheel,
-                    persist_preferences: true,
-                    ..TerminalEventUpdate::default()
-                });
-            }
-        }
+            ),
+        ),
         Event::Resize(_, _) => {
             return Ok(TerminalEventUpdate {
                 needs_redraw: true,
@@ -510,10 +430,28 @@ fn handle_terminal_event(
                 ..TerminalEventUpdate::default()
             });
         }
-        _ => {}
+        _ => return Ok(TerminalEventUpdate::default()),
+    };
+    if outcome == InputOutcome::Quit {
+        return Ok(TerminalEventUpdate {
+            quit: true,
+            ..TerminalEventUpdate::default()
+        });
     }
-
-    Ok(TerminalEventUpdate::default())
+    let refreshed = context.apply_input_outcome(outcome)?;
+    if !refreshed
+        && before.active_tab != context.state.active_tab
+        && visible_trace_id(context.state, context.snapshot).is_some()
+    {
+        refresh_detail_state(context.query, context.state, context.snapshot)?;
+    }
+    let changed = refreshed || before != *context.state;
+    Ok(TerminalEventUpdate {
+        needs_redraw: changed,
+        render_ready: changed && !is_wheel,
+        persist_preferences: changed,
+        ..TerminalEventUpdate::default()
+    })
 }
 
 fn persist_preferences_if_changed(state: &UiState, saved_preferences: &mut UserPreferences) {
@@ -523,18 +461,35 @@ fn persist_preferences_if_changed(state: &UiState, saved_preferences: &mut UserP
     }
 }
 
-impl TerminalEventContext<'_> {
+impl DashboardContext<'_> {
+    fn replace_snapshot(
+        &mut self,
+        mut next: DashboardSnapshot,
+        filters: QueryFilters,
+    ) -> Result<()> {
+        let anchor = trace_paging::TraceListAnchor::capture(self.snapshot, self.state);
+        let selected = selected_llm_span_id(self.snapshot, self.state);
+        self.timeline_loader
+            .retain_until_refresh(self.snapshot, &mut next);
+        *self.snapshot = next;
+        restore_selected_llm_span(self.snapshot, self.state, selected);
+        trace_paging::sync_first_page_for_filters(
+            self.query,
+            self.state,
+            self.snapshot,
+            self.trace_paging,
+            self.trace_page_tx,
+            filters,
+            anchor,
+        )?;
+        refresh_detail_state(self.query, self.state, self.snapshot)
+    }
+
     fn apply_input_outcome(&mut self, outcome: InputOutcome) -> Result<bool> {
         match outcome {
             InputOutcome::None => Ok(false),
             InputOutcome::RefreshDetails => {
-                refresh_detail_state(
-                    self.query,
-                    self.state,
-                    self.snapshot,
-                    self.trace_detail_cache,
-                    self.llm_timeline_cache,
-                )?;
+                refresh_detail_state(self.query, self.state, self.snapshot)?;
                 if let Some(id) = self
                     .state
                     .findings
@@ -548,27 +503,7 @@ impl TerminalEventContext<'_> {
             }
             InputOutcome::RefreshSnapshot => {
                 let filters = input::filters(self.state, &self.snapshot.services);
-                let trace_anchor =
-                    trace_paging::TraceListAnchor::capture(self.snapshot, self.state);
-                let selected_llm_span_id = selected_llm_span_id(self.snapshot, self.state);
-                *self.snapshot = self.query.snapshot(&filters)?;
-                restore_selected_llm_span(self.snapshot, self.state, selected_llm_span_id);
-                trace_paging::sync_first_page_for_filters(
-                    self.query,
-                    self.state,
-                    self.snapshot,
-                    self.trace_paging,
-                    self.trace_page_tx,
-                    filters,
-                    trace_anchor,
-                )?;
-                refresh_detail_state(
-                    self.query,
-                    self.state,
-                    self.snapshot,
-                    self.trace_detail_cache,
-                    self.llm_timeline_cache,
-                )?;
+                self.replace_snapshot(self.query.snapshot(&filters)?, filters)?;
                 Ok(true)
             }
             InputOutcome::Quit => Ok(false),
@@ -583,19 +518,19 @@ fn focus_span(state: &mut UiState, snapshot: &DashboardSnapshot, id: &str) {
     }
 }
 
-fn selected_llm_span_id(snapshot: &DashboardSnapshot, state: &UiState) -> Option<(String, String)> {
-    snapshot
-        .llm
-        .get(state.selected_llm)
-        .map(|item| (item.trace_id.clone(), item.span_id.clone()))
+fn selected_llm_span_id(snapshot: &DashboardSnapshot, state: &UiState) -> Option<LlmSpanKey> {
+    snapshot.llm.get(state.selected_llm).map(|item| LlmSpanKey {
+        trace_id: item.trace_id.clone(),
+        span_id: item.span_id.clone(),
+    })
 }
 
 fn restore_selected_llm_span(
     snapshot: &DashboardSnapshot,
     state: &mut UiState,
-    selected_span_id: Option<(String, String)>,
+    selected_span_id: Option<LlmSpanKey>,
 ) {
-    if let Some((trace_id, span_id)) = selected_span_id
+    if let Some(LlmSpanKey { trace_id, span_id }) = selected_span_id
         && let Some(index) = snapshot
             .llm
             .iter()
@@ -607,34 +542,34 @@ fn restore_selected_llm_span(
     }
 }
 
+fn visible_trace_id<'a>(state: &UiState, snapshot: &'a DashboardSnapshot) -> Option<&'a str> {
+    if state.active_tab != Tab::Traces.index() || state.trace_view_mode != TraceViewMode::Detail {
+        return None;
+    }
+    snapshot
+        .traces
+        .get(state.selected_trace)
+        .map(|trace| trace.trace_id.as_str())
+}
+
 fn refresh_detail_state(
     query: &QueryService,
     state: &mut UiState,
     snapshot: &mut DashboardSnapshot,
-    trace_detail_cache: &mut TraceDetailCache,
-    llm_timeline_cache: &LlmTimelineCache,
 ) -> Result<()> {
     sort_llm_rows(state, snapshot);
-
-    if Tab::ALL[state.active_tab] == Tab::Traces && state.trace_view_mode == TraceViewMode::Detail {
-        let filters = input::filters(state, &snapshot.services);
-        if let Some(trace) = snapshot.traces.get(state.selected_trace) {
-            let next_key = TraceDetailCacheKey {
-                trace: trace.clone(),
-                filters,
-            };
-            if trace_detail_cache.key.as_ref() != Some(&next_key) {
-                trace_detail_cache.spans = query.trace_detail(&trace.trace_id)?;
-                trace_detail_cache.key = Some(next_key);
-            }
-            snapshot.selected_trace = trace_detail_cache.spans.clone();
-        } else {
-            snapshot.selected_trace.clear();
+    // The selection may have moved since the background refresh began.
+    if let Some(id) = visible_trace_id(state, snapshot) {
+        if snapshot
+            .selected_trace
+            .first()
+            .is_none_or(|span| span.trace_id != id)
+        {
+            snapshot.selected_trace = query.trace_detail(id)?;
         }
     } else {
         snapshot.selected_trace.clear();
     }
-    sync_llm_timeline_from_cache(state, snapshot, llm_timeline_cache);
     Ok(())
 }
 
@@ -678,115 +613,55 @@ fn compare_llm_summary(
     primary
         .then_with(|| right.started_at_unix_nano.cmp(&left.started_at_unix_nano))
         .then_with(|| right.span_id.cmp(&left.span_id))
+        .then_with(|| right.trace_id.cmp(&left.trace_id))
 }
 
-fn sync_llm_timeline_from_cache(
-    state: &UiState,
-    snapshot: &mut DashboardSnapshot,
-    llm_timeline_cache: &LlmTimelineCache,
-) {
-    if Tab::ALL[state.active_tab] != Tab::Llm {
-        snapshot.selected_llm_timeline.clear();
-        return;
+impl TimelineLoader {
+    // The snapshot owns the only copy of the timeline. Keep it visible until
+    // refreshed, provided the selection still matches when we next draw.
+    fn retain_until_refresh(
+        &mut self,
+        snapshot: &mut DashboardSnapshot,
+        next: &mut DashboardSnapshot,
+    ) {
+        next.selected_llm_timeline = std::mem::take(&mut snapshot.selected_llm_timeline);
+        self.refresh = true;
     }
 
-    let Some(llm) = snapshot.llm.get(state.selected_llm) else {
-        snapshot.selected_llm_timeline.clear();
-        return;
-    };
-
-    let key = LlmTimelineCacheKey {
-        trace_id: llm.trace_id.clone(),
-        span_id: llm.span_id.clone(),
-    };
-    if llm_timeline_cache.key.as_ref() == Some(&key) {
-        snapshot.selected_llm_timeline = llm_timeline_cache.items.clone();
-    } else {
-        snapshot.selected_llm_timeline.clear();
-    }
-}
-
-fn selected_llm_timeline_key(
-    state: &UiState,
-    snapshot: &DashboardSnapshot,
-) -> Option<LlmTimelineCacheKey> {
-    if Tab::ALL[state.active_tab] != Tab::Llm {
-        return None;
+    fn begin(&mut self, state: &UiState, snapshot: &mut DashboardSnapshot) -> Option<LlmSpanKey> {
+        if state.active_tab != Tab::Llm.index() {
+            return None;
+        }
+        let desired = selected_llm_span_id(snapshot, state);
+        if self.displayed != desired {
+            snapshot.selected_llm_timeline.clear();
+            self.displayed = None;
+        }
+        if self.in_flight || (self.displayed.is_some() && !self.refresh) {
+            return None;
+        }
+        let key = desired?;
+        self.in_flight = true;
+        self.refresh = false;
+        Some(key)
     }
 
-    snapshot
-        .llm
-        .get(state.selected_llm)
-        .map(|llm| LlmTimelineCacheKey {
-            trace_id: llm.trace_id.clone(),
-            span_id: llm.span_id.clone(),
-        })
-}
-
-fn drive_llm_timeline_refresh(
-    query: &QueryService,
-    state: &UiState,
-    snapshot: &mut DashboardSnapshot,
-    llm_timeline_cache: &mut LlmTimelineCache,
-    llm_timeline_refresh: &mut LlmTimelineRefreshState,
-    llm_refresh_tx: &mpsc::UnboundedSender<LlmTimelineRefreshResult>,
-) {
-    let desired = selected_llm_timeline_key(state, snapshot);
-    llm_timeline_refresh.desired = desired.clone();
-    sync_llm_timeline_from_cache(state, snapshot, llm_timeline_cache);
-
-    let Some(desired) = desired else {
-        return;
-    };
-
-    if llm_timeline_cache.key.as_ref() == Some(&desired)
-        || llm_timeline_refresh.in_flight.as_ref() == Some(&desired)
-    {
-        return;
+    fn finish(
+        &mut self,
+        result: LlmTimelineRefreshResult,
+        state: &UiState,
+        snapshot: &mut DashboardSnapshot,
+    ) {
+        self.in_flight = false;
+        if selected_llm_span_id(snapshot, state).as_ref() != Some(&result.key) {
+            return;
+        }
+        // On read failure retry at the next snapshot, not on every frame.
+        self.displayed = Some(result.key);
+        if let Ok(items) = result.timeline {
+            snapshot.selected_llm_timeline = items;
+        }
     }
-
-    if llm_timeline_refresh.in_flight.is_some() {
-        return;
-    }
-
-    llm_timeline_refresh.in_flight = Some(desired.clone());
-    spawn_llm_timeline_refresh(query.clone(), desired, llm_refresh_tx.clone());
-}
-
-fn apply_llm_timeline_refresh_result(
-    result: LlmTimelineRefreshResult,
-    state: &UiState,
-    snapshot: &mut DashboardSnapshot,
-    llm_timeline_cache: &mut LlmTimelineCache,
-    llm_timeline_refresh: &mut LlmTimelineRefreshState,
-    query: &QueryService,
-    llm_refresh_tx: &mpsc::UnboundedSender<LlmTimelineRefreshResult>,
-) {
-    let key = LlmTimelineCacheKey {
-        trace_id: result.trace_id,
-        span_id: result.span_id,
-    };
-
-    if llm_timeline_refresh.in_flight.as_ref() == Some(&key) {
-        llm_timeline_refresh.in_flight = None;
-    }
-
-    if llm_timeline_refresh.desired.as_ref() == Some(&key)
-        && let Ok(timeline) = result.timeline
-    {
-        llm_timeline_cache.key = Some(key.clone());
-        llm_timeline_cache.items = timeline;
-    }
-
-    sync_llm_timeline_from_cache(state, snapshot, llm_timeline_cache);
-    drive_llm_timeline_refresh(
-        query,
-        state,
-        snapshot,
-        llm_timeline_cache,
-        llm_timeline_refresh,
-        llm_refresh_tx,
-    );
 }
 
 fn snapshot_refresh_interval_ms(tick_rate_ms: u64) -> u64 {
@@ -797,11 +672,22 @@ fn spawn_snapshot_refresh(
     query: QueryService,
     filters: QueryFilters,
     rules: crate::findings::Rules,
+    trace_id: Option<String>,
     request_id: u64,
     refresh_tx: mpsc::UnboundedSender<SnapshotRefreshResult>,
 ) {
     task::spawn_blocking(move || {
-        let snapshot = query.terminal_snapshot(&filters, &rules);
+        // A replacement span can change attributes or events without changing
+        // the trace summary. Refresh visible detail on this worker as well.
+        let snapshot =
+            query
+                .terminal_snapshot(&filters, &rules)
+                .and_then(|(mut snapshot, findings)| {
+                    if let Some(id) = trace_id {
+                        snapshot.selected_trace = query.trace_detail(&id)?;
+                    }
+                    Ok((snapshot, findings))
+                });
         let _ = refresh_tx.send(SnapshotRefreshResult {
             request_id,
             filters,
@@ -812,78 +698,141 @@ fn spawn_snapshot_refresh(
 
 fn spawn_llm_timeline_refresh(
     query: QueryService,
-    key: LlmTimelineCacheKey,
+    key: LlmSpanKey,
     refresh_tx: mpsc::UnboundedSender<LlmTimelineRefreshResult>,
 ) {
     task::spawn_blocking(move || {
         let timeline = query.llm_timeline(&key.trace_id, &key.span_id);
-        let _ = refresh_tx.send(LlmTimelineRefreshResult {
-            trace_id: key.trace_id,
-            span_id: key.span_id,
-            timeline,
-        });
+        let _ = refresh_tx.send(LlmTimelineRefreshResult { key, timeline });
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MIN_SNAPSHOT_REFRESH_MS, TraceDetailCacheKey, snapshot_refresh_interval_ms, sort_llm_rows,
+        MIN_SNAPSHOT_REFRESH_MS, refresh_detail_state, snapshot_refresh_interval_ms, sort_llm_rows,
+        spawn_snapshot_refresh,
     };
     use crate::{
-        domain::{DashboardSnapshot, LlmSummary, OverviewStats, TraceSummary},
-        query::{LogFilters, QueryFilters, TimeWindow},
-        ui::{LlmSortMode, UiState},
+        domain::{DashboardSnapshot, LlmSummary, OverviewStats},
+        query::{QueryFilters, QueryService},
+        store::Store,
+        ui::{LlmSortMode, Tab, TraceViewMode, UiState},
     };
 
-    fn trace_summary(span_count: i64) -> TraceSummary {
-        TraceSummary {
-            trace_id: "trace-1".to_string(),
-            service_name: "api".to_string(),
-            root_name: "request".to_string(),
-            span_count,
-            error_count: 0,
-            duration_ms: 10.0,
-            started_at_unix_nano: 1,
-        }
-    }
-
-    fn filters(search_query: Option<&str>) -> QueryFilters {
-        QueryFilters {
-            service: Some("api".to_string()),
-            errors_only: false,
-            time_window: TimeWindow::OneHour,
-            search_query: search_query.map(str::to_string),
-            log_filters: LogFilters::default(),
+    #[tokio::test]
+    async fn open_trace_refreshes_even_if_only_child_content_changes() {
+        use opentelemetry_proto::tonic::{
+            collector::trace::v1::ExportTraceServiceRequest,
+            trace::v1::{ResourceSpans, ScopeSpans, Span},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db"), 24, 1000).unwrap();
+        let query = QueryService::new(store.clone(), 10);
+        let now = chrono::Utc::now().timestamp_nanos_opt().unwrap() as u64;
+        let span = |id, parent: Vec<u8>, name: &str| Span {
+            trace_id: vec![1; 16],
+            span_id: vec![id; 8],
+            parent_span_id: parent,
+            name: name.into(),
+            start_time_unix_nano: now + u64::from(id),
+            end_time_unix_nano: now + 1000,
+            ..Default::default()
+        };
+        let mut state = UiState {
+            active_tab: Tab::Traces.index(),
+            trace_view_mode: TraceViewMode::Detail,
+            ..UiState::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut previous = None;
+        for name in ["before", "after"] {
+            store
+                .ingest_traces(ExportTraceServiceRequest {
+                    resource_spans: vec![ResourceSpans {
+                        scope_spans: vec![ScopeSpans {
+                            spans: vec![span(1, vec![], "root"), span(2, vec![1; 8], name)],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                })
+                .unwrap();
+            spawn_snapshot_refresh(
+                query.clone(),
+                QueryFilters::default(),
+                Default::default(),
+                Some("01".repeat(16)),
+                1,
+                tx.clone(),
+            );
+            let (mut snapshot, _) = rx.recv().await.unwrap().snapshot.unwrap();
+            assert_eq!(snapshot.selected_trace[1].span_name, name);
+            if let Some(summary) = previous {
+                assert_eq!(snapshot.traces[0], summary);
+            }
+            previous = Some(snapshot.traces[0].clone());
+            refresh_detail_state(&query, &mut state, &mut snapshot).unwrap();
+            assert_eq!(snapshot.selected_trace[1].span_name, name);
         }
     }
 
     #[test]
-    fn trace_detail_cache_key_changes_when_filters_change() {
-        let first = TraceDetailCacheKey {
-            trace: trace_summary(2),
-            filters: filters(None),
+    fn late_trace_detail_cannot_replace_the_current_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("test.db"), 24, 1000).unwrap();
+        let mut snapshot = crate::testing::dashboard_snapshot();
+        let mut state = UiState {
+            active_tab: Tab::Traces.index(),
+            trace_view_mode: TraceViewMode::Detail,
+            selected_trace: 1,
+            ..UiState::default()
         };
-        let second = TraceDetailCacheKey {
-            trace: trace_summary(2),
-            filters: filters(Some("timeout")),
-        };
-
-        assert_ne!(first, second);
+        refresh_detail_state(&QueryService::new(store, 10), &mut state, &mut snapshot).unwrap();
+        assert!(snapshot.selected_trace.is_empty());
     }
 
     #[test]
-    fn trace_detail_cache_key_changes_when_trace_summary_changes() {
-        let first = TraceDetailCacheKey {
-            trace: trace_summary(2),
-            filters: filters(None),
+    fn timeline_rejects_late_results_even_when_traces_share_a_span_id() {
+        let mut snapshot = crate::testing::dashboard_snapshot();
+        let mut state = UiState {
+            active_tab: Tab::Llm.index(),
+            ..UiState::default()
         };
-        let second = TraceDetailCacheKey {
-            trace: trace_summary(3),
-            filters: filters(None),
-        };
+        let mut loader = super::TimelineLoader::default();
+        let items = std::mem::take(&mut snapshot.selected_llm_timeline);
+        snapshot.llm[1].span_id = snapshot.llm[0].span_id.clone();
+        snapshot.llm[1].trace_id = "another-trace".into();
+        let first = loader.begin(&state, &mut snapshot).unwrap();
+        state.selected_llm = 1;
+        assert!(loader.begin(&state, &mut snapshot).is_none());
+        loader.finish(
+            super::LlmTimelineRefreshResult {
+                key: first,
+                timeline: Ok(items.clone()),
+            },
+            &state,
+            &mut snapshot,
+        );
+        assert!(snapshot.selected_llm_timeline.is_empty());
 
-        assert_ne!(first, second);
+        let second = loader.begin(&state, &mut snapshot).unwrap();
+        assert_eq!(second.trace_id, "another-trace");
+        loader.finish(
+            super::LlmTimelineRefreshResult {
+                key: second,
+                timeline: Ok(items.clone()),
+            },
+            &state,
+            &mut snapshot,
+        );
+        assert_eq!(snapshot.selected_llm_timeline, items);
+        assert!(loader.begin(&state, &mut snapshot).is_none());
+        let mut next = snapshot.clone();
+        next.selected_llm_timeline.clear();
+        loader.retain_until_refresh(&mut snapshot, &mut next);
+        assert!(loader.begin(&state, &mut next).is_some());
+        assert_eq!(next.selected_llm_timeline, items);
     }
 
     #[test]

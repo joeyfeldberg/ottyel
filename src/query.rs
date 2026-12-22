@@ -58,6 +58,9 @@ pub struct MetricCursor {
 pub struct LlmCursor {
     pub started_at_unix_nano: i64,
     pub span_id: String,
+    // Older MCP cursors ended at span_id. An empty final key skips that entire tie.
+    #[serde(default)]
+    pub trace_id: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -265,7 +268,6 @@ impl QueryService {
         )?;
 
         Ok(DashboardSnapshot {
-            services: services.clone(),
             overview: OverviewStats {
                 service_count: services.len(),
                 trace_count,
@@ -274,6 +276,7 @@ impl QueryService {
                 metric_count,
                 llm_count,
             },
+            services,
             traces,
             selected_trace: Vec::new(),
             logs,

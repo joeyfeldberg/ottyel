@@ -424,6 +424,64 @@ fn cursor_pages_advance_without_rereading_rows() {
 }
 
 #[test]
+fn llm_pages_keep_tied_span_ids_from_distinct_traces() {
+    let tempdir = tempdir().unwrap();
+    let store = Store::open(&tempdir.path().join("ottyel.db"), 24, 1000).unwrap();
+    let now = now_nanos();
+    for index in 0..3 {
+        let mut request = bounded_llm_trace_request(now, index);
+        request.resource_spans[0].scope_spans[0].spans[0].span_id = vec![42; 8];
+        store.ingest_traces(request).unwrap();
+    }
+
+    let mut request = PageRequest::first(1);
+    for index in (0..3).rev() {
+        let page = store
+            .recent_llm_page(Some("api"), &request, Some(now), Some("gpt-test"))
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].model, format!("gpt-test-{index}"));
+        assert_eq!(page.next_cursor.is_some(), index > 0);
+        request.cursor = page.next_cursor;
+    }
+}
+
+#[test]
+fn llm_search_matches_span_names_literally_across_lists_and_aggregates() {
+    let tempdir = tempdir().unwrap();
+    let store = Store::open(&tempdir.path().join("ottyel.db"), 24, 1000).unwrap();
+    let now = now_nanos();
+    for (index, name) in ["agent's 5%_off", "agent's 500off"].into_iter().enumerate() {
+        let mut request = bounded_llm_trace_request(now, index as u8);
+        request.resource_spans[0].scope_spans[0].spans[0].name = name.into();
+        store.ingest_traces(request).unwrap();
+    }
+
+    let search = Some("agent's 5%_");
+    for threshold in [None, Some(now)] {
+        let calls = store
+            .recent_llm(Some("api"), 10, threshold, search)
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model, "gpt-test-0");
+        let rollups = store.llm_rollups(Some("api"), threshold, search).unwrap();
+        assert_eq!(rollups.len(), 3);
+        assert!(rollups.iter().all(|r| r.call_count == 1));
+        let sessions = store.llm_sessions(Some("api"), threshold, search).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].correlation_id, "conv-0");
+        let models = store
+            .llm_model_comparisons(Some("api"), threshold, search)
+            .unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model, calls[0].model);
+        let top = store.llm_top_calls(Some("api"), threshold, search).unwrap();
+        assert_eq!(top.len(), 2);
+        assert!(top.iter().all(|call| call.trace_id == calls[0].trace_id));
+    }
+}
+
+#[test]
 fn llm_rollups_group_tokens_latency_errors_and_cost() {
     let tempdir = tempdir().unwrap();
     let store = Store::open(&tempdir.path().join("ottyel.db"), 24, 1000).unwrap();

@@ -164,14 +164,15 @@ pub(super) fn and_threshold_clause(column: &str, threshold_unix_nano: Option<i64
 }
 
 pub(super) fn like_pattern(value: &str) -> String {
-    format!("%{}%", escape_like(value))
+    escape_sql(&like_parameter(value))
 }
 
-fn escape_like(value: &str) -> String {
-    escape_sql(value)
+pub(super) fn like_parameter(value: &str) -> String {
+    let escaped = value
         .replace('\\', "\\\\")
         .replace('%', "\\%")
-        .replace('_', "\\_")
+        .replace('_', "\\_");
+    format!("%{escaped}%")
 }
 
 pub(super) fn log_severity_clause(filter: LogSeverityFilter) -> Option<String> {

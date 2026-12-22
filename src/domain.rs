@@ -8,7 +8,7 @@ pub(crate) mod run;
 
 pub type AttributeMap = BTreeMap<String, Value>;
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LlmAttributes {
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -55,14 +55,14 @@ pub struct TraceSummary {
     pub started_at_unix_nano: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpanEventDetail {
     pub name: String,
     pub timestamp_unix_nano: i64,
     pub attributes: AttributeMap,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpanLinkDetail {
     pub trace_id: String,
     pub span_id: String,
@@ -70,7 +70,7 @@ pub struct SpanLinkDetail {
     pub attributes: AttributeMap,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpanDetail {
     pub trace_id: String,
     pub span_id: String,
@@ -652,7 +652,7 @@ pub fn project_llm_timeline(spans: &[SpanDetail], llm_span_id: &str) -> Vec<LlmT
         });
     }
 
-    let descendants = llm_descendants(spans, llm_span_id);
+    let descendants = llm_descendants(spans, llm_span);
     for span in descendants {
         let tool_name = span_tool_name(span);
         let kind = if tool_name.is_some() {
@@ -695,14 +695,20 @@ pub fn project_llm_timeline(spans: &[SpanDetail], llm_span_id: &str) -> Vec<LlmT
     timeline
 }
 
-fn llm_descendants<'a>(spans: &'a [SpanDetail], llm_span_id: &str) -> Vec<&'a SpanDetail> {
+fn llm_descendants<'a>(spans: &'a [SpanDetail], root: &'a SpanDetail) -> Vec<&'a SpanDetail> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut children: HashMap<&str, Vec<&SpanDetail>> = HashMap::new();
+    for span in spans.iter().filter(|span| span.trace_id == root.trace_id) {
+        children.entry(&span.parent_span_id).or_default().push(span);
+    }
     let mut descendants = Vec::new();
-    let mut frontier = vec![llm_span_id];
-    let mut visited = std::collections::HashSet::from([llm_span_id]);
+    let mut frontier = vec![root.span_id.as_str()];
+    let mut visited = HashSet::from([root.span_id.as_str()]);
 
     while let Some(parent_id) = frontier.pop() {
-        for span in spans.iter().filter(|span| span.parent_span_id == parent_id) {
-            if !visited.insert(&span.span_id) {
+        for span in children.remove(parent_id).unwrap_or_default() {
+            if !visited.insert(span.span_id.as_str()) {
                 continue;
             }
             frontier.push(span.span_id.as_str());
@@ -984,5 +990,13 @@ mod tests {
         assert_eq!(timeline[1].kind.label(), "tool");
         assert_eq!(timeline[1].label, "lookup_customer");
         assert_eq!(timeline[2].kind.label(), "output");
+
+        let mut mixed = spans.clone();
+        mixed.push(SpanDetail {
+            trace_id: "trace-2".into(),
+            span_id: "other".into(),
+            ..spans[1].clone()
+        });
+        assert_eq!(project_llm_timeline(&mixed, "llm"), timeline);
     }
 }

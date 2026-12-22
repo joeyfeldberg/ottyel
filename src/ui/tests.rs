@@ -21,28 +21,25 @@ use super::{
     },
     details::{
         build_log_detail_lines, format_log_body, llm_detail_lines, llm_timeline_panel_lines,
-        wrapped_line_count,
+        paragraph,
     },
     geometry::trace_tree_scroll_offset,
     traces::{
-        build_trace_tree_lines, first_llm_trace_index, format_duration_compact,
-        format_machine_local_time, format_trace_timestamp, next_error_trace_index,
-        parent_trace_index, previous_error_trace_index, root_trace_index, selected_trace_row,
-        trace_row_badges, trace_row_display_name, trace_tree_rows, trace_window, waterfall_bar,
+        build_trace_tree_lines, first_llm_trace_index, next_error_trace_index, parent_trace_index,
+        previous_error_trace_index, root_trace_index, trace_row_badges, trace_row_display_name,
+        trace_tree_rows, trace_window, waterfall_bar,
     },
 };
 
 #[test]
 fn trace_tree_rows_follow_parent_child_structure() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "root", "", "request", 0, 100),
-            span_with_parent("trace", "cache", "http", "cache.get", 20, 30),
-            span_with_parent("trace", "http", "root", "http.call", 10, 70),
-            span_with_parent("trace", "db", "root", "db.query", 75, 95),
-        ],
-        &HashSet::new(),
-    );
+    let spans = [
+        span_with_parent("trace", "root", "", "request", 0, 100),
+        span_with_parent("trace", "cache", "http", "cache.get", 20, 30),
+        span_with_parent("trace", "http", "root", "http.call", 10, 70),
+        span_with_parent("trace", "db", "root", "db.query", 75, 95),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::new());
 
     let rendered = rows
         .into_iter()
@@ -57,36 +54,69 @@ fn trace_tree_rows_follow_parent_child_structure() {
 
 #[test]
 fn selected_trace_row_uses_tree_order() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "root", "", "request", 0, 100),
-            span_with_parent("trace", "child-a", "root", "http.call", 10, 70),
-            span_with_parent("trace", "child-b", "root", "db.query", 75, 95),
-        ],
-        &HashSet::new(),
-    );
+    let mut snapshot = crate::testing::dashboard_snapshot();
+    snapshot.selected_trace = vec![
+        span_with_parent("trace", "child-b", "root", "db.query", 75, 95),
+        span_with_parent("trace", "root", "", "request", 0, 100),
+        span_with_parent("trace", "child-a", "root", "http.call", 10, 70),
+    ];
+    let state = UiState {
+        selected_trace_span: 1,
+        ..UiState::default()
+    };
+    let selected = super::selected_trace_span_detail(&snapshot, &state).unwrap();
+    assert_eq!(selected.span_name, "http.call");
+}
 
+#[test]
+fn deep_trace_keeps_the_same_critical_path_when_collapsed() {
+    let mut spans = vec![span_with_parent("trace", "0", "", "request", 0, 100)];
+    for i in 1..10_000 {
+        spans.push(span_with_parent(
+            "trace",
+            &i.to_string(),
+            &(i - 1).to_string(),
+            "step",
+            0,
+            100,
+        ));
+    }
+    let rows = trace_tree_rows(&spans, &HashSet::new());
+    assert_eq!(rows.len(), spans.len());
+    assert_eq!(rows.last().unwrap().depth, spans.len() - 1);
+    assert!(rows.iter().all(|row| row.is_critical));
+    let collapsed = trace_tree_rows(&spans, &HashSet::from(["1".into()]));
+    assert_eq!(collapsed.len(), 2);
+    assert!(collapsed[1].is_critical);
+}
+
+#[test]
+fn zero_duration_span_at_the_end_uses_the_last_waterfall_cell() {
+    let spans = [
+        span_with_parent("trace", "root", "", "request", 0, 100),
+        span_with_parent("trace", "end", "root", "flush", 100, 100),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::new());
+    let bar = waterfall_bar(trace_window(&spans), &rows[1], 8);
     assert_eq!(
-        selected_trace_row(&rows, 1).map(|row| row.span.span_name.as_str()),
-        Some("http.call")
+        (bar.before.as_str(), bar.active.as_str(), bar.after.as_str()),
+        ("───────", "━", "")
     );
 }
 
 #[test]
 fn trace_tree_rows_hide_collapsed_subtrees() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "root", "", "request", 0, 100),
-            span_with_parent("trace", "http", "root", "http.call", 10, 70),
-            span_with_parent("trace", "cache", "http", "cache.get", 20, 30),
-            span_with_parent("trace", "db", "root", "db.query", 75, 95),
-        ],
-        &HashSet::from(["http".to_string()]),
-    );
+    let spans = [
+        span_with_parent("trace", "root", "", "request", 0, 100),
+        span_with_parent("trace", "http", "root", "http.call", 10, 70),
+        span_with_parent("trace", "cache", "http", "cache.get", 20, 30),
+        span_with_parent("trace", "db", "root", "db.query", 75, 95),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::from(["http".to_string()]));
 
     let rendered = rows
         .into_iter()
-        .map(|row| row.span.span_name)
+        .map(|row| row.span.span_name.as_str())
         .collect::<Vec<_>>();
 
     assert_eq!(rendered, vec!["request", "http.call", "db.query"]);
@@ -94,16 +124,14 @@ fn trace_tree_rows_hide_collapsed_subtrees() {
 
 #[test]
 fn trace_tree_rows_mark_latest_finishing_path_as_critical() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "root", "", "request", 0, 100),
-            span_with_parent("trace", "fast", "root", "fast.step", 10, 30),
-            span_with_parent("trace", "slow", "root", "slow.step", 20, 90),
-            span_with_parent("trace", "slow-leaf", "slow", "slow.leaf", 40, 95),
-            span_with_parent("trace", "other", "root", "other.step", 50, 80),
-        ],
-        &HashSet::new(),
-    );
+    let spans = [
+        span_with_parent("trace", "root", "", "request", 0, 100),
+        span_with_parent("trace", "fast", "root", "fast.step", 10, 30),
+        span_with_parent("trace", "slow", "root", "slow.step", 20, 90),
+        span_with_parent("trace", "slow-leaf", "slow", "slow.leaf", 40, 95),
+        span_with_parent("trace", "other", "root", "other.step", 50, 80),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::new());
 
     let critical = rows
         .iter()
@@ -116,15 +144,13 @@ fn trace_tree_rows_mark_latest_finishing_path_as_critical() {
 
 #[test]
 fn critical_path_uses_exclusive_time_not_only_latest_finish() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "root", "", "request", 0, 100),
-            span_with_parent("trace", "heavy", "root", "heavy.branch", 0, 90),
-            span_with_parent("trace", "heavy-leaf", "heavy", "heavy.leaf", 80, 90),
-            span_with_parent("trace", "late", "root", "late.branch", 91, 100),
-        ],
-        &HashSet::new(),
-    );
+    let spans = [
+        span_with_parent("trace", "root", "", "request", 0, 100),
+        span_with_parent("trace", "heavy", "root", "heavy.branch", 0, 90),
+        span_with_parent("trace", "heavy-leaf", "heavy", "heavy.leaf", 80, 90),
+        span_with_parent("trace", "late", "root", "late.branch", 91, 100),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::new());
 
     let critical = rows
         .iter()
@@ -137,15 +163,13 @@ fn critical_path_uses_exclusive_time_not_only_latest_finish() {
 
 #[test]
 fn trace_tree_rows_support_multiple_roots() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "root-b", "", "background.job", 40, 80),
-            span_with_parent("trace", "root-a", "", "http.request", 0, 100),
-            span_with_parent("trace", "child-a", "root-a", "db.query", 10, 20),
-            span_with_parent("trace", "child-b", "root-b", "cache.get", 50, 60),
-        ],
-        &HashSet::new(),
-    );
+    let spans = [
+        span_with_parent("trace", "root-b", "", "background.job", 40, 80),
+        span_with_parent("trace", "root-a", "", "http.request", 0, 100),
+        span_with_parent("trace", "child-a", "root-a", "db.query", 10, 20),
+        span_with_parent("trace", "child-b", "root-b", "cache.get", 50, 60),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::new());
 
     let rendered = rows
         .iter()
@@ -165,13 +189,11 @@ fn trace_tree_rows_support_multiple_roots() {
 
 #[test]
 fn trace_tree_rows_treat_missing_parent_as_root() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "orphan", "missing-parent", "orphan.step", 0, 10),
-            span_with_parent("trace", "root", "", "request", 20, 40),
-        ],
-        &HashSet::new(),
-    );
+    let spans = [
+        span_with_parent("trace", "orphan", "missing-parent", "orphan.step", 0, 10),
+        span_with_parent("trace", "root", "", "request", 20, 40),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::new());
 
     let rendered = rows
         .iter()
@@ -183,15 +205,13 @@ fn trace_tree_rows_treat_missing_parent_as_root() {
 
 #[test]
 fn trace_tree_rows_sort_out_of_order_arrival_by_start_time() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "child-late", "root", "third", 70, 80),
-            span_with_parent("trace", "root", "", "request", 0, 100),
-            span_with_parent("trace", "child-early", "root", "first", 10, 20),
-            span_with_parent("trace", "child-mid", "root", "second", 40, 50),
-        ],
-        &HashSet::new(),
-    );
+    let spans = [
+        span_with_parent("trace", "child-late", "root", "third", 70, 80),
+        span_with_parent("trace", "root", "", "request", 0, 100),
+        span_with_parent("trace", "child-early", "root", "first", 10, 20),
+        span_with_parent("trace", "child-mid", "root", "second", 40, 50),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::new());
 
     let rendered = rows
         .iter()
@@ -203,16 +223,14 @@ fn trace_tree_rows_sort_out_of_order_arrival_by_start_time() {
 
 #[test]
 fn trace_tree_rows_preserve_deep_nesting_depths() {
-    let rows = trace_tree_rows(
-        &[
-            span_with_parent("trace", "level-4", "level-3", "level-4", 40, 50),
-            span_with_parent("trace", "level-2", "level-1", "level-2", 20, 60),
-            span_with_parent("trace", "level-0", "", "level-0", 0, 100),
-            span_with_parent("trace", "level-3", "level-2", "level-3", 30, 55),
-            span_with_parent("trace", "level-1", "level-0", "level-1", 10, 70),
-        ],
-        &HashSet::new(),
-    );
+    let spans = [
+        span_with_parent("trace", "level-4", "level-3", "level-4", 40, 50),
+        span_with_parent("trace", "level-2", "level-1", "level-2", 20, 60),
+        span_with_parent("trace", "level-0", "", "level-0", 0, 100),
+        span_with_parent("trace", "level-3", "level-2", "level-3", 30, 55),
+        span_with_parent("trace", "level-1", "level-0", "level-1", 10, 70),
+    ];
+    let rows = trace_tree_rows(&spans, &HashSet::new());
 
     let rendered = rows
         .iter()
@@ -301,15 +319,15 @@ fn waterfall_bar_uses_relative_trace_timing() {
 
 #[test]
 fn duration_format_compacts_long_values() {
-    assert_eq!(format_duration_compact(58.6), "58.6ms");
-    assert_eq!(format_duration_compact(1_101.7), "1.10s");
-    assert_eq!(format_duration_compact(62_500.0), "1.0m");
+    assert_eq!(super::format::duration(58.6), "58.6ms");
+    assert_eq!(super::format::duration(1_101.7), "1.10s");
+    assert_eq!(super::format::duration(62_500.0), "1.0m");
 }
 
 #[test]
 fn trace_timestamp_uses_time_only_for_today() {
     let now = Local::now();
-    let rendered = format_trace_timestamp(now.timestamp_nanos_opt().unwrap_or_default());
+    let rendered = super::format::local_time(now.timestamp_nanos_opt().unwrap_or_default());
     assert_eq!(rendered.len(), 8);
     assert_eq!(&rendered[2..3], ":");
     assert_eq!(&rendered[5..6], ":");
@@ -318,7 +336,7 @@ fn trace_timestamp_uses_time_only_for_today() {
 #[test]
 fn machine_local_time_includes_calendar_date_for_older_events() {
     let older = Local::now() - Duration::days(1);
-    let rendered = format_machine_local_time(older.timestamp_nanos_opt().unwrap_or_default());
+    let rendered = super::format::local_time(older.timestamp_nanos_opt().unwrap_or_default());
     assert_eq!(rendered.len(), 19);
     assert_eq!(&rendered[4..5], "-");
     assert_eq!(&rendered[7..8], "-");
@@ -1118,7 +1136,9 @@ fn wrapped_line_count_uses_visual_width() {
         ratatui::text::Line::from("123456789"),
         ratatui::text::Line::from("ok"),
     ];
-    assert_eq!(wrapped_line_count(&lines, 4), 4);
+    assert_eq!(paragraph(lines).line_count(4), 4);
+    let wide = paragraph(vec![ratatui::text::Line::from("東京東京")]);
+    assert_eq!(wide.line_count(4), 2);
 }
 
 #[test]

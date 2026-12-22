@@ -181,16 +181,13 @@ pub(super) fn handle_key(
         {
             toggle_selected_trace_subtree(state, snapshot)
         }
-        KeyCode::Char(' ') if active_detail_pane_height(root, state).is_some() => {
-            scroll_active_detail_page(1, root, state);
-            return InputOutcome::None;
-        }
-        KeyCode::Char(' ')
-            if active_detail_pane_height(root, state).is_some()
-                && modifiers.contains(KeyModifiers::SHIFT) =>
-        {
-            scroll_active_detail_page(-1, root, state);
-            return InputOutcome::None;
+        KeyCode::Char(' ') => {
+            let direction = if modifiers.contains(KeyModifiers::SHIFT) {
+                -1
+            } else {
+                1
+            };
+            scroll_active_detail_page(direction, root, state);
         }
         KeyCode::Char('e') => {
             state.errors_only = !state.errors_only;
@@ -221,11 +218,11 @@ pub(super) fn handle_key(
             cycle_time_window(state);
             return InputOutcome::RefreshSnapshot;
         }
-        KeyCode::Char('1') => state.active_tab = tab_index(Tab::Overview),
-        KeyCode::Char('2') => state.active_tab = tab_index(Tab::Traces),
-        KeyCode::Char('3') => state.active_tab = tab_index(Tab::Logs),
-        KeyCode::Char('4') => state.active_tab = tab_index(Tab::Metrics),
-        KeyCode::Char('5') => state.active_tab = tab_index(Tab::Llm),
+        KeyCode::Char('1') => state.active_tab = Tab::Overview.index(),
+        KeyCode::Char('2') => state.active_tab = Tab::Traces.index(),
+        KeyCode::Char('3') => state.active_tab = Tab::Logs.index(),
+        KeyCode::Char('4') => state.active_tab = Tab::Metrics.index(),
+        KeyCode::Char('5') => state.active_tab = Tab::Llm.index(),
         KeyCode::Char('s') if !snapshot.services.is_empty() => {
             state.service_filter_index = match state.service_filter_index {
                 None => Some(0),
@@ -369,12 +366,12 @@ fn active_detail_pane_height(root: Rect, state: &UiState) -> Option<usize> {
     }
 }
 
-fn scroll_active_detail_page(direction: isize, root: Rect, state: &mut UiState) {
+fn scroll_active_detail_page(direction: i16, root: Rect, state: &mut UiState) {
     let Some(viewport_height) = active_detail_pane_height(root, state) else {
         return;
     };
     let page_step = viewport_height.saturating_sub(1).max(1) as i16;
-    scroll_detail((direction as i16) * page_step, state);
+    scroll_detail(direction * page_step, state);
 }
 
 pub(super) fn handle_mouse(
@@ -446,12 +443,9 @@ pub(super) fn sync_selection(state: &mut UiState, snapshot: &DashboardSnapshot) 
         state.selected_log = 0;
         state.log_feed_scroll = 0;
     }
-    state.selected_metric = state
-        .selected_metric
-        .min(crate::ui::metric_series_count(snapshot).saturating_sub(1));
-    state.metric_feed_scroll = state
-        .metric_feed_scroll
-        .min(crate::ui::metric_series_count(snapshot).saturating_sub(1));
+    let last_metric = crate::ui::metric_series_count(snapshot).saturating_sub(1);
+    state.selected_metric = state.selected_metric.min(last_metric);
+    state.metric_feed_scroll = state.metric_feed_scroll.min(last_metric);
     state.selected_llm = state.selected_llm.min(snapshot.llm.len().saturating_sub(1));
     state.llm_feed_scroll = state
         .llm_feed_scroll
@@ -462,13 +456,6 @@ pub(super) fn sync_selection(state: &mut UiState, snapshot: &DashboardSnapshot) 
     {
         state.service_filter_index = None;
     }
-}
-
-fn tab_index(tab: Tab) -> usize {
-    Tab::ALL
-        .iter()
-        .position(|candidate| *candidate == tab)
-        .unwrap_or(0)
 }
 
 pub(super) fn filters(state: &UiState, services: &[String]) -> QueryFilters {
@@ -1126,7 +1113,7 @@ fn pivot_trace_span_to_logs(state: &mut UiState, snapshot: &DashboardSnapshot) -
         return false;
     };
 
-    state.active_tab = tab_index(Tab::Logs);
+    state.active_tab = Tab::Logs.index();
     state.logs_focus = PaneFocus::Primary;
     state.selected_log = 0;
     state.log_feed_scroll = 0;
@@ -1134,8 +1121,8 @@ fn pivot_trace_span_to_logs(state: &mut UiState, snapshot: &DashboardSnapshot) -
     state.log_detail_scroll = 0;
     state.log_tail = false;
     state.log_correlation_filter = LogCorrelationFilter::All;
-    state.log_pinned_trace_id = Some(span.trace_id);
-    state.log_pinned_span_id = Some(span.span_id);
+    state.log_pinned_trace_id = Some(span.trace_id.clone());
+    state.log_pinned_span_id = Some(span.span_id.clone());
     true
 }
 
@@ -1445,7 +1432,7 @@ fn execute_palette_action(
 ) -> InputOutcome {
     match action {
         PaletteAction::SwitchTab(tab) => {
-            state.active_tab = tab_index(tab);
+            state.active_tab = tab.index();
         }
         PaletteAction::SetTheme(theme) => {
             state.theme = theme;
@@ -1473,12 +1460,12 @@ fn execute_palette_action(
         }
         PaletteAction::ReturnToTraceList => {
             state.comparison = None;
-            state.active_tab = tab_index(Tab::Traces);
+            state.active_tab = Tab::Traces.index();
             state.trace_view_mode = TraceViewMode::List;
             state.trace_focus = TraceFocus::TraceList;
         }
         PaletteAction::ToggleLogTail => {
-            state.active_tab = tab_index(Tab::Logs);
+            state.active_tab = Tab::Logs.index();
             state.log_tail = !state.log_tail;
             if state.log_tail {
                 state.selected_log = 0;
@@ -1490,7 +1477,7 @@ fn execute_palette_action(
             return InputOutcome::RefreshSnapshot;
         }
         PaletteAction::ClearLogSearch => {
-            state.active_tab = tab_index(Tab::Logs);
+            state.active_tab = Tab::Logs.index();
             state.log_search_query.clear();
             state.log_search_mode = false;
             return InputOutcome::RefreshSnapshot;
@@ -2276,6 +2263,15 @@ mod tests {
 
         assert_eq!(outcome, InputOutcome::None);
         assert!(state.llm_detail_scroll > 1);
+
+        super::handle_key(
+            KeyCode::Char(' '),
+            KeyModifiers::SHIFT,
+            Rect::new(0, 0, 120, 40),
+            &mut state,
+            &snapshot,
+        );
+        assert_eq!(state.llm_detail_scroll, 0);
     }
 
     #[test]

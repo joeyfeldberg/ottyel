@@ -4,13 +4,13 @@ use ratatui::{
     prelude::Style,
     symbols::Marker,
     text::{Line, Span},
-    widgets::{Axis, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table, Wrap},
+    widgets::{Axis, Cell, Chart, Clear, Dataset, GraphType, Paragraph, Row, Table},
 };
 
 use crate::domain::{DashboardSnapshot, truncate};
 
 use super::{
-    LlmFocus, Palette, PaneFocus, UiState, chrome, details, format, geometry, metrics, style,
+    LlmFocus, Palette, PaneFocus, UiState, chrome, format, geometry, metrics, style,
     traces::render_empty,
 };
 
@@ -19,7 +19,7 @@ pub(crate) fn render_logs(
     area: Rect,
     snapshot: &DashboardSnapshot,
     state: &UiState,
-    detail_lines: &[Line<'static>],
+    detail: &Paragraph<'static>,
     palette: Palette,
 ) {
     let panels = geometry::log_sections(area, state.log_split_pct);
@@ -88,9 +88,9 @@ pub(crate) fn render_logs(
     }
 
     frame.render_widget(
-        Paragraph::new(detail_lines.to_vec())
+        detail
+            .clone()
             .scroll((state.log_detail_scroll, 0))
-            .wrap(Wrap { trim: false })
             .block(style::panel(
                 "Log",
                 state.logs_focus == PaneFocus::Detail,
@@ -105,7 +105,7 @@ pub(crate) fn render_metrics(
     area: Rect,
     snapshot: &DashboardSnapshot,
     state: &UiState,
-    detail_lines: &[Line<'static>],
+    detail: &Paragraph<'static>,
     palette: Palette,
 ) {
     let panels = geometry::metric_sections(area, state.metric_split_pct);
@@ -175,9 +175,9 @@ pub(crate) fn render_metrics(
     render_metric_chart(frame, right[0], series.get(selected), palette);
 
     frame.render_widget(
-        Paragraph::new(detail_lines.to_vec())
+        detail
+            .clone()
             .scroll((state.metric_detail_scroll, 0))
-            .wrap(Wrap { trim: false })
             .block(style::panel(
                 "Series",
                 state.metrics_focus == PaneFocus::Detail,
@@ -263,7 +263,8 @@ pub(crate) fn render_llm(
     area: Rect,
     snapshot: &DashboardSnapshot,
     state: &UiState,
-    detail_lines: &[Line<'static>],
+    detail: &Paragraph<'static>,
+    timeline: &Paragraph<'static>,
     palette: Palette,
 ) {
     let panels = geometry::llm_sections(area, state.llm_split_pct);
@@ -358,9 +359,9 @@ pub(crate) fn render_llm(
 
     frame.render_widget(Clear, right[0]);
     frame.render_widget(
-        Paragraph::new(detail_lines.to_vec())
+        detail
+            .clone()
             .scroll((state.llm_detail_scroll, 0))
-            .wrap(Wrap { trim: false })
             .block(style::panel(
                 "Call",
                 state.llm_focus == LlmFocus::Detail,
@@ -371,9 +372,9 @@ pub(crate) fn render_llm(
 
     frame.render_widget(Clear, right[1]);
     frame.render_widget(
-        Paragraph::new(details::llm_timeline_panel_lines(snapshot, state, palette))
+        timeline
+            .clone()
             .scroll((state.llm_timeline_scroll, 0))
-            .wrap(Wrap { trim: false })
             .block(style::panel(
                 "Timeline",
                 state.llm_focus == LlmFocus::Timeline,

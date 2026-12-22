@@ -231,6 +231,32 @@ fn search_traces_accepts_returned_cursor() {
 }
 
 #[test]
+fn search_llm_accepts_current_and_legacy_cursors() {
+    let query = empty_query();
+    let now = current_unix_nanos();
+    for index in 1..=3 {
+        let mut request = trace_request(if index == 1 { now - 1 } else { now }, index);
+        let span = &mut request.resource_spans[0].scope_spans[0].spans[0];
+        span.span_id = vec![42; 8];
+        span.attributes
+            .push(string_attr("gen_ai.request.model", "test"));
+        query._writer.ingest_traces(request).unwrap();
+    }
+
+    let first = call_tool(&query, "search_llm", json!({"limit": 1}));
+    let mut cursor = first["nextCursor"].clone();
+    assert_eq!(cursor["trace_id"], "03".repeat(16));
+    let second = call_tool(&query, "search_llm", json!({"limit": 1, "cursor": cursor}));
+    assert_eq!(second["llm"][0]["trace_id"], "02".repeat(16));
+
+    // The old two-field cursor meant "after every call with this time and span ID".
+    cursor.as_object_mut().unwrap().remove("trace_id");
+    let legacy = call_tool(&query, "search_llm", json!({"limit": 1, "cursor": cursor}));
+    assert_eq!(legacy["llm"][0]["trace_id"], "01".repeat(16));
+    assert!(legacy["nextCursor"].is_null());
+}
+
+#[test]
 fn search_logs_accepts_returned_cursor() {
     let query = query_with_trace_and_logs();
     let first = call_tool(

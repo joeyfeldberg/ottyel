@@ -18,7 +18,7 @@ pub(crate) fn render(
     area: Rect,
     snapshot: &DashboardSnapshot,
     state: &UiState,
-    trace_detail_lines: &[Line<'static>],
+    detail: &Paragraph<'static>,
     palette: Palette,
 ) {
     if let Some(view) = &state.comparison {
@@ -91,9 +91,9 @@ pub(crate) fn render(
     );
 
     frame.render_widget(
-        Paragraph::new(trace_detail_lines.to_vec())
+        detail
+            .clone()
             .scroll((state.trace_detail_scroll, 0))
-            .wrap(Wrap { trim: false })
             .block(style::panel(
                 "Span",
                 state.trace_focus == TraceFocus::TraceDetail,
@@ -155,7 +155,7 @@ fn render_trace_list(
                     if compact {
                         super::format::clock(trace.started_at_unix_nano)
                     } else {
-                        format_trace_timestamp(trace.started_at_unix_nano)
+                        super::format::local_time(trace.started_at_unix_nano)
                     },
                     palette,
                 )),
@@ -166,7 +166,7 @@ fn render_trace_list(
                 Cell::from(truncate(&simplify_wrapper_name(&trace.root_name), 60)),
                 Cell::from(Line::from(trace.span_count.to_string()).right_aligned()),
                 Cell::from(Line::from(errors).right_aligned()),
-                Cell::from(Line::from(format_duration_compact(trace.duration_ms)).right_aligned()),
+                Cell::from(Line::from(super::format::duration(trace.duration_ms)).right_aligned()),
                 Cell::from(Line::from(vec![
                     Span::styled(
                         action,
@@ -263,7 +263,7 @@ fn trace_summary_lines(
             style::muted("service ", palette),
             style::colored(trace.service_name.clone(), palette.accent),
             style::muted("   duration ", palette),
-            style::plain(format_duration_compact(trace.duration_ms), palette),
+            style::plain(super::format::duration(trace.duration_ms), palette),
             style::muted("   spans ", palette),
             style::plain(trace.span_count.to_string(), palette),
             style::muted("   errors ", palette),
@@ -302,61 +302,59 @@ pub(crate) fn render_empty(
     );
 }
 
-pub(crate) fn format_trace_timestamp(started_at_unix_nano: i64) -> String {
-    format_machine_local_time(started_at_unix_nano)
-}
-
-pub(crate) fn format_machine_local_time(unix_nano: i64) -> String {
-    super::format::local_time(unix_nano)
-}
-
-pub(crate) fn trace_tree_rows(
-    spans: &[SpanDetail],
+pub(crate) fn trace_tree_rows<'a>(
+    spans: &'a [SpanDetail],
     collapsed_span_ids: &HashSet<String>,
-) -> Vec<TraceTreeRow> {
-    if spans.is_empty() {
-        return Vec::new();
-    }
-
-    let mut spans_by_id = HashMap::with_capacity(spans.len());
-    let mut children_by_parent: HashMap<String, Vec<usize>> = HashMap::new();
+) -> Vec<TraceTreeRow<'a>> {
+    let by_id: HashMap<_, _> = spans
+        .iter()
+        .enumerate()
+        .map(|(index, span)| (span.span_id.as_str(), index))
+        .collect();
+    let mut children = vec![Vec::new(); spans.len()];
     let mut roots = Vec::new();
-
     for (index, span) in spans.iter().enumerate() {
-        spans_by_id.insert(span.span_id.clone(), index);
-    }
-
-    for (index, span) in spans.iter().enumerate() {
-        if span.parent_span_id.is_empty() || !spans_by_id.contains_key(&span.parent_span_id) {
-            roots.push(index);
+        if !span.parent_span_id.is_empty()
+            && let Some(&parent) = by_id.get(span.parent_span_id.as_str())
+        {
+            children[parent].push(index);
         } else {
-            children_by_parent
-                .entry(span.parent_span_id.clone())
-                .or_default()
-                .push(index);
+            roots.push(index);
         }
     }
-
     sort_span_indexes(&mut roots, spans);
-    for children in children_by_parent.values_mut() {
-        sort_span_indexes(children, spans);
+    for siblings in &mut children {
+        sort_span_indexes(siblings, spans);
     }
 
-    let critical_path_span_ids = critical_path_span_ids(&roots, spans, &children_by_parent);
-
-    let mut rows = Vec::with_capacity(spans.len());
-    for root_index in &roots {
-        push_tree_rows(
-            *root_index,
-            spans,
-            &children_by_parent,
-            collapsed_span_ids,
-            &critical_path_span_ids,
-            &mut rows,
-            0,
-        );
+    // Keep the full preorder for critical-path scoring, even below collapsed rows.
+    // An explicit stack also handles deeply nested traces without recursion.
+    let mut order = Vec::with_capacity(spans.len());
+    let mut pending: Vec<_> = roots.iter().rev().map(|&i| (i, 0)).collect();
+    while let Some((index, depth)) = pending.pop() {
+        order.push((index, depth));
+        pending.extend(children[index].iter().rev().map(|&i| (i, depth + 1)));
     }
+    let critical = critical_path(&roots, spans, &children, &order);
 
+    let mut rows = Vec::with_capacity(order.len());
+    let mut collapsed_depth = None;
+    for (index, depth) in order {
+        if collapsed_depth.is_some_and(|parent| depth > parent) {
+            continue;
+        }
+        let span = &spans[index];
+        let has_children = !children[index].is_empty();
+        let is_collapsed = has_children && collapsed_span_ids.contains(&span.span_id);
+        collapsed_depth = is_collapsed.then_some(depth);
+        rows.push(TraceTreeRow {
+            depth,
+            has_children,
+            is_collapsed,
+            is_critical: critical[index],
+            span,
+        });
+    }
     rows
 }
 
@@ -369,16 +367,16 @@ pub fn selected_trace_tree_span(
     state: &UiState,
 ) -> Option<(String, bool)> {
     let rows = trace_tree_rows(&snapshot.selected_trace, &state.collapsed_trace_spans);
-    selected_trace_row(&rows, state.selected_trace_span)
+    rows.get(state.selected_trace_span)
         .map(|row| (row.span.span_id.clone(), row.has_children))
 }
 
-pub(crate) fn selected_trace_span_detail(
-    snapshot: &DashboardSnapshot,
+pub(crate) fn selected_trace_span_detail<'a>(
+    snapshot: &'a DashboardSnapshot,
     state: &UiState,
-) -> Option<SpanDetail> {
+) -> Option<&'a SpanDetail> {
     let rows = trace_tree_rows(&snapshot.selected_trace, &state.collapsed_trace_spans);
-    selected_trace_row(&rows, state.selected_trace_span).map(|row| row.span.clone())
+    rows.get(state.selected_trace_span).map(|row| row.span)
 }
 
 pub fn previous_error_trace_index(snapshot: &DashboardSnapshot, state: &UiState) -> Option<usize> {
@@ -397,7 +395,7 @@ pub fn next_error_trace_index(snapshot: &DashboardSnapshot, state: &UiState) -> 
 
 pub fn parent_trace_index(snapshot: &DashboardSnapshot, state: &UiState) -> Option<usize> {
     let rows = trace_tree_rows(&snapshot.selected_trace, &state.collapsed_trace_spans);
-    let row = selected_trace_row(&rows, state.selected_trace_span)?;
+    let row = rows.get(state.selected_trace_span)?;
     if row.span.parent_span_id.is_empty() {
         return None;
     }
@@ -408,27 +406,9 @@ pub fn parent_trace_index(snapshot: &DashboardSnapshot, state: &UiState) -> Opti
 
 pub fn root_trace_index(snapshot: &DashboardSnapshot, state: &UiState) -> Option<usize> {
     let rows = trace_tree_rows(&snapshot.selected_trace, &state.collapsed_trace_spans);
-    let row = selected_trace_row(&rows, state.selected_trace_span)?;
-
-    let spans_by_id = snapshot
-        .selected_trace
+    rows.get(..=state.selected_trace_span)?
         .iter()
-        .map(|span| (span.span_id.as_str(), span))
-        .collect::<HashMap<_, _>>();
-
-    let mut current = row.span.span_id.as_str();
-    let mut root = current;
-    while let Some(span) = spans_by_id.get(current) {
-        if span.parent_span_id.is_empty() {
-            root = span.span_id.as_str();
-            break;
-        }
-        root = span.parent_span_id.as_str();
-        current = span.parent_span_id.as_str();
-    }
-
-    rows.iter()
-        .position(|candidate| candidate.span.span_id == root)
+        .rposition(|row| row.depth == 0)
 }
 
 pub fn first_llm_trace_index(snapshot: &DashboardSnapshot, state: &UiState) -> Option<usize> {
@@ -484,13 +464,6 @@ pub(crate) fn trace_tree_total_lines(tree_rows: &[TraceTreeRow], no_trace_select
     }
 }
 
-pub(crate) fn selected_trace_row(
-    rows: &[TraceTreeRow],
-    selected_index: usize,
-) -> Option<&TraceTreeRow> {
-    rows.get(selected_index)
-}
-
 pub(crate) fn trace_window(spans: &[SpanDetail]) -> TraceWindow {
     let start_unix_nano = spans
         .iter()
@@ -516,15 +489,15 @@ pub(crate) struct TraceWindow {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct TraceTreeRow {
+pub(crate) struct TraceTreeRow<'a> {
     pub(crate) depth: usize,
     pub(crate) has_children: bool,
     pub(crate) is_collapsed: bool,
     pub(crate) is_critical: bool,
-    pub(crate) span: SpanDetail,
+    pub(crate) span: &'a SpanDetail,
 }
 
-impl TraceTreeRow {
+impl TraceTreeRow<'_> {
     fn disclosure(&self) -> &'static str {
         if self.has_children {
             if self.is_collapsed { "▸ " } else { "▾ " }
@@ -572,16 +545,16 @@ pub(crate) fn build_trace_tree_lines(
                     prefix.insert_str(0, "• ");
                 }
             }
-            let duration = format_duration_compact(row.span.duration_ms);
-            let display_name = trace_row_display_name(&row.span);
-            let mut badges = trace_row_badges(&row.span);
+            let duration = super::format::duration(row.span.duration_ms);
+            let display_name = trace_row_display_name(row.span);
+            let mut badges = trace_row_badges(row.span);
             if row.is_critical {
                 badges.push(TraceRowBadge {
                     label: "hot path".to_string(),
                 });
             }
             let selected = index == selected_index;
-            let name_style = if is_low_signal_wrapper_span(&row.span) {
+            let name_style = if is_low_signal_wrapper_span(row.span) {
                 let mut style = Style::default().fg(palette.muted).patch(selection_style);
                 if row.is_critical {
                     style = style.add_modifier(ratatui::prelude::Modifier::BOLD);
@@ -829,145 +802,42 @@ fn is_low_signal_wrapper_span(span: &SpanDetail) -> bool {
     ) || span.span_name.starts_with("Prompt: ")
 }
 
-fn push_tree_rows(
-    span_index: usize,
-    spans: &[SpanDetail],
-    children_by_parent: &HashMap<String, Vec<usize>>,
-    collapsed_span_ids: &HashSet<String>,
-    critical_path_span_ids: &HashSet<String>,
-    rows: &mut Vec<TraceTreeRow>,
-    depth: usize,
-) {
-    let has_children = children_by_parent.contains_key(&spans[span_index].span_id);
-    let is_collapsed = has_children && collapsed_span_ids.contains(&spans[span_index].span_id);
-    rows.push(TraceTreeRow {
-        depth,
-        has_children,
-        is_collapsed,
-        is_critical: critical_path_span_ids.contains(&spans[span_index].span_id),
-        span: spans[span_index].clone(),
-    });
-
-    if is_collapsed {
-        return;
-    }
-
-    if let Some(children) = children_by_parent.get(&spans[span_index].span_id) {
-        for child_index in children {
-            push_tree_rows(
-                *child_index,
-                spans,
-                children_by_parent,
-                collapsed_span_ids,
-                critical_path_span_ids,
-                rows,
-                depth + 1,
-            );
-        }
-    }
-}
-
-fn critical_path_span_ids(
+fn critical_path(
     roots: &[usize],
     spans: &[SpanDetail],
-    children_by_parent: &HashMap<String, Vec<usize>>,
-) -> HashSet<String> {
-    let mut path = HashSet::new();
-    if spans.is_empty() {
-        return path;
+    children: &[Vec<usize>],
+    order: &[(usize, usize)],
+) -> Vec<bool> {
+    // In reverse preorder each child's cost is known before its parent's.
+    let mut costs = vec![0_i64; spans.len()];
+    for &(index, _) in order.iter().rev() {
+        let child_cost = children[index].iter().map(|&i| costs[i]).max().unwrap_or(0);
+        costs[index] =
+            exclusive_span_nanos(index, spans, &children[index]).saturating_add(child_cost);
     }
-    let mut memo = vec![None; spans.len()];
-    let Some(root_index) = select_critical_child(roots, spans, children_by_parent, &mut memo)
-    else {
-        return path;
-    };
-    mark_critical_path(root_index, spans, children_by_parent, &mut memo, &mut path);
 
+    let mut path = vec![false; spans.len()];
+    let mut candidates = roots;
+    while let Some(&index) = candidates.iter().max_by(|&&a, &&b| {
+        let (left, right) = (&spans[a], &spans[b]);
+        costs[a]
+            .cmp(&costs[b])
+            .then(left.end_time_unix_nano.cmp(&right.end_time_unix_nano))
+            .then(left.duration_ms.total_cmp(&right.duration_ms))
+            .then(right.start_time_unix_nano.cmp(&left.start_time_unix_nano))
+            .then(left.span_name.cmp(&right.span_name))
+    }) {
+        path[index] = true;
+        candidates = &children[index];
+    }
     path
 }
 
-fn mark_critical_path(
-    span_index: usize,
-    spans: &[SpanDetail],
-    children_by_parent: &HashMap<String, Vec<usize>>,
-    memo: &mut [Option<i64>],
-    path: &mut HashSet<String>,
-) {
-    path.insert(spans[span_index].span_id.clone());
-    let Some(children) = children_by_parent.get(&spans[span_index].span_id) else {
-        return;
-    };
-    let Some(child_index) = select_critical_child(children, spans, children_by_parent, memo) else {
-        return;
-    };
-    mark_critical_path(child_index, spans, children_by_parent, memo, path);
-}
-
-fn select_critical_child(
-    indexes: &[usize],
-    spans: &[SpanDetail],
-    children_by_parent: &HashMap<String, Vec<usize>>,
-    memo: &mut [Option<i64>],
-) -> Option<usize> {
-    indexes.iter().copied().max_by(|left, right| {
-        critical_path_cost(*left, spans, children_by_parent, memo)
-            .cmp(&critical_path_cost(*right, spans, children_by_parent, memo))
-            .then(
-                spans[*left]
-                    .end_time_unix_nano
-                    .cmp(&spans[*right].end_time_unix_nano),
-            )
-            .then(
-                spans[*left]
-                    .duration_ms
-                    .total_cmp(&spans[*right].duration_ms),
-            )
-            .then(
-                spans[*right]
-                    .start_time_unix_nano
-                    .cmp(&spans[*left].start_time_unix_nano),
-            )
-            .then(spans[*left].span_name.cmp(&spans[*right].span_name))
-    })
-}
-
-fn critical_path_cost(
-    span_index: usize,
-    spans: &[SpanDetail],
-    children_by_parent: &HashMap<String, Vec<usize>>,
-    memo: &mut [Option<i64>],
-) -> i64 {
-    if let Some(cost) = memo[span_index] {
-        return cost;
-    }
-
-    let child_cost = children_by_parent
-        .get(&spans[span_index].span_id)
-        .and_then(|children| {
-            children
-                .iter()
-                .map(|child| critical_path_cost(*child, spans, children_by_parent, memo))
-                .max()
-        })
-        .unwrap_or(0);
-    let cost =
-        exclusive_span_nanos(span_index, spans, children_by_parent).saturating_add(child_cost);
-    memo[span_index] = Some(cost);
-    cost
-}
-
-fn exclusive_span_nanos(
-    span_index: usize,
-    spans: &[SpanDetail],
-    children_by_parent: &HashMap<String, Vec<usize>>,
-) -> i64 {
+fn exclusive_span_nanos(span_index: usize, spans: &[SpanDetail], children: &[usize]) -> i64 {
     let span = &spans[span_index];
     let span_start = span.start_time_unix_nano;
     let span_end = span.end_time_unix_nano.max(span_start);
     let span_duration = span_end.saturating_sub(span_start);
-    let Some(children) = children_by_parent.get(&span.span_id) else {
-        return span_duration;
-    };
 
     let mut covered = 0_i64;
     let mut current_start = None;
@@ -1043,7 +913,8 @@ pub(crate) fn waterfall_bar(
     let start = (row.span.start_time_unix_nano - trace_window.start_unix_nano).max(0) as f64;
     let end = (row.span.end_time_unix_nano - trace_window.start_unix_nano).max(0) as f64;
 
-    let left = ((start / total) * width as f64).floor() as usize;
+    // A zero-duration span at the end still occupies the last cell.
+    let left = (((start / total) * width as f64).floor() as usize).min(width - 1);
     let mut right = ((end / total) * width as f64).ceil() as usize;
     right = right.clamp(left.saturating_add(1), width);
 
@@ -1052,8 +923,4 @@ pub(crate) fn waterfall_bar(
         active: "━".repeat(right.saturating_sub(left)),
         after: "─".repeat(width.saturating_sub(right)),
     }
-}
-
-pub(crate) fn format_duration_compact(duration_ms: f64) -> String {
-    super::format::duration(duration_ms)
 }

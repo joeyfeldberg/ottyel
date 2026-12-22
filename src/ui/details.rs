@@ -1,198 +1,133 @@
 use ratatui::{
     prelude::Style,
     text::{Line, Span},
+    widgets::{Paragraph, Wrap},
 };
 
+use crate::config::Theme;
 use crate::domain::{
-    DashboardSnapshot, LlmTimelineItem, LlmTimelineKind, LogSummary, MetricSummary, SpanDetail,
-    truncate,
+    DashboardSnapshot, LlmSummary, LlmTimelineItem, LlmTimelineKind, LogSummary, MetricSummary,
+    SpanDetail, truncate,
 };
 
-use super::{Palette, UiState, format, metrics, style, traces};
+use super::{Palette, Tab, TraceViewMode, UiState, format, metrics, style, traces};
 
 const LLM_PREVIEW_LINE_LIMIT: usize = 8;
 const LLM_PREVIEW_WRAP_WIDTH_ESTIMATE: usize = 100;
 
+/// Only the active detail pane is measured and drawn. The timeline can arrive
+/// independently of the selected call, so it is prepared separately.
 #[derive(Debug, Default)]
-pub(crate) struct TraceDetailLinesCache {
-    key: Option<TraceDetailLinesKey>,
-    lines: Vec<Line<'static>>,
+pub struct RenderCache {
+    theme: Option<Theme>,
+    key: Option<DetailKey>,
+    pub(super) detail: Paragraph<'static>,
+    pub(super) timeline: Paragraph<'static>,
 }
 
-#[derive(Debug, Clone, Eq, PartialEq)]
-struct TraceDetailLinesKey {
-    trace_id: String,
-    span_id: String,
-    root_span_id: Option<String>,
-    root_span_name: Option<String>,
-    end_time_unix_nano: i64,
-    attribute_count: usize,
-    resource_attribute_count: usize,
-    event_count: usize,
-    link_count: usize,
+#[derive(Debug)]
+enum DetailKey {
+    Trace {
+        span: Box<SpanDetail>,
+        root: Option<(String, String)>,
+    },
+    Log(Box<LogSummary>),
+    Metric(Vec<MetricSummary>),
+    Llm {
+        call: Box<LlmSummary>,
+        expand_prompt: bool,
+        expand_output: bool,
+    },
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct LogDetailLinesCache {
-    key: Option<crate::domain::LogSummary>,
-    lines: Vec<Line<'static>>,
+pub(super) fn paragraph(lines: Vec<Line<'static>>) -> Paragraph<'static> {
+    Paragraph::new(lines).wrap(Wrap { trim: false })
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct MetricDetailLinesCache {
-    key: Option<MetricDetailLinesKey>,
-    lines: Vec<Line<'static>>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct MetricDetailLinesKey {
-    selected: MetricSummary,
-    series: Vec<MetricSummary>,
-}
-
-#[derive(Debug, Default)]
-pub(crate) struct LlmDetailLinesCache {
-    key: Option<LlmDetailLinesKey>,
-    lines: Vec<Line<'static>>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct LlmDetailLinesKey {
-    item: crate::domain::LlmSummary,
-    timeline: Vec<LlmTimelineItem>,
-    expand_prompt: bool,
-    expand_output: bool,
-}
-
-pub(crate) fn selected_metric_series(
-    snapshot: &DashboardSnapshot,
-    selected_index: usize,
-) -> Vec<MetricSummary> {
-    let series = metrics::metric_series(snapshot);
-    let selected = metrics::clamp_selection(selected_index, series.len());
-    series
-        .get(selected)
-        .map(|series| series.points.iter().map(|point| (*point).clone()).collect())
-        .unwrap_or_default()
-}
-
-pub(crate) fn sync_trace_detail_lines_cache(
-    snapshot: &DashboardSnapshot,
-    state: &UiState,
-    palette: Palette,
-    cache: &mut TraceDetailLinesCache,
-) {
-    let Some(span) = traces::selected_trace_span_detail(snapshot, state) else {
+pub fn sync_render_cache(snapshot: &DashboardSnapshot, state: &UiState, cache: &mut RenderCache) {
+    if cache.theme != Some(state.theme) {
+        cache.theme = Some(state.theme);
         cache.key = None;
-        cache.lines = vec![Line::raw(
-            "Select a trace and move focus to the tree to inspect spans.",
-        )];
-        return;
-    };
-    let root_span = root_span_detail(&snapshot.selected_trace);
-
-    let next_key = TraceDetailLinesKey {
-        trace_id: span.trace_id.clone(),
-        span_id: span.span_id.clone(),
-        root_span_id: root_span.map(|span| span.span_id.clone()),
-        root_span_name: root_span.map(|span| span.span_name.clone()),
-        end_time_unix_nano: span.end_time_unix_nano,
-        attribute_count: span.attributes.len(),
-        resource_attribute_count: span.resource_attributes.len(),
-        event_count: span.events.len(),
-        link_count: span.links.len(),
-    };
-
-    if cache.key.as_ref() != Some(&next_key) {
-        cache.lines = build_span_detail_lines(&span, root_span, palette);
-        cache.key = Some(next_key);
     }
-}
-
-pub(crate) fn cached_trace_detail_lines(cache: &TraceDetailLinesCache) -> &[Line<'static>] {
-    &cache.lines
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn log_detail_lines(
-    snapshot: &DashboardSnapshot,
-    state: &UiState,
-    palette: Palette,
-) -> Vec<Line<'static>> {
-    snapshot
-        .logs
-        .get(state.selected_log)
-        .map(|log| build_log_detail_lines(log, palette))
-        .unwrap_or_else(|| vec![Line::raw("No log selected.")])
-}
-
-pub(crate) fn sync_log_detail_lines_cache(
-    snapshot: &DashboardSnapshot,
-    state: &UiState,
-    palette: Palette,
-    cache: &mut LogDetailLinesCache,
-) {
-    let Some(log) = snapshot.logs.get(state.selected_log) else {
-        cache.key = None;
-        cache.lines = vec![Line::raw("No log selected.")];
-        return;
+    let palette = Palette::from_theme(state.theme);
+    let lines = match Tab::ALL[state.active_tab] {
+        Tab::Traces if state.trace_view_mode == TraceViewMode::Detail => {
+            let Some(span) = traces::selected_trace_span_detail(snapshot, state) else {
+                cache.key = None;
+                cache.detail = paragraph(vec![Line::raw(
+                    "Select a trace and move focus to the tree to inspect spans.",
+                )]);
+                return;
+            };
+            let root = root_span_detail(&snapshot.selected_trace);
+            let root_label = root.map(|r| (r.span_id.as_str(), r.span_name.as_str()));
+            if let Some(DetailKey::Trace { span: old, root }) = &cache.key
+                && old.as_ref() == span
+                && root.as_ref().map(|(id, name)| (id.as_str(), name.as_str())) == root_label
+            {
+                return;
+            }
+            cache.key = Some(DetailKey::Trace {
+                span: Box::new(span.clone()),
+                root: root.map(|r| (r.span_id.clone(), r.span_name.clone())),
+            });
+            build_span_detail_lines(span, root, palette)
+        }
+        Tab::Logs => {
+            let Some(log) = snapshot.logs.get(state.selected_log) else {
+                cache.key = None;
+                cache.detail = paragraph(vec![Line::raw("No log selected.")]);
+                return;
+            };
+            if let Some(DetailKey::Log(old)) = &cache.key
+                && old.as_ref() == log
+            {
+                return;
+            }
+            cache.key = Some(DetailKey::Log(Box::new(log.clone())));
+            build_log_detail_lines(log, palette)
+        }
+        Tab::Metrics => {
+            let series = metrics::metric_series(snapshot);
+            let selected = metrics::clamp_selection(state.selected_metric, series.len());
+            let points = series
+                .get(selected)
+                .map(|s| s.points.as_slice())
+                .unwrap_or_default();
+            if let Some(DetailKey::Metric(old)) = &cache.key
+                && old.iter().eq(points.iter().copied())
+            {
+                return;
+            }
+            cache.key = Some(DetailKey::Metric(points.iter().copied().cloned().collect()));
+            build_metric_detail_lines(points, palette)
+        }
+        Tab::Llm => {
+            cache.timeline = paragraph(llm_timeline_panel_lines(snapshot, state, palette));
+            let call = snapshot.llm.get(state.selected_llm);
+            if let Some(DetailKey::Llm {
+                call: old,
+                expand_prompt,
+                expand_output,
+            }) = &cache.key
+                && Some(old.as_ref()) == call
+                && *expand_prompt == state.llm_expand_prompt
+                && *expand_output == state.llm_expand_output
+            {
+                return;
+            }
+            cache.key = call.map(|call| DetailKey::Llm {
+                call: Box::new(call.clone()),
+                expand_prompt: state.llm_expand_prompt,
+                expand_output: state.llm_expand_output,
+            });
+            llm_detail_lines(snapshot, state, palette)
+        }
+        Tab::Traces | Tab::Overview => return,
     };
-
-    if cache.key.as_ref() != Some(log) {
-        cache.lines = build_log_detail_lines(log, palette);
-        cache.key = Some(log.clone());
-    }
+    cache.detail = paragraph(lines);
 }
 
-pub(crate) fn cached_log_detail_lines(cache: &LogDetailLinesCache) -> &[Line<'static>] {
-    &cache.lines
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
-pub(crate) fn metric_detail_lines(
-    snapshot: &DashboardSnapshot,
-    state: &UiState,
-    palette: Palette,
-) -> Vec<Line<'static>> {
-    build_metric_detail_lines(
-        &selected_metric_series(snapshot, state.selected_metric),
-        palette,
-    )
-}
-
-pub(crate) fn sync_metric_detail_lines_cache(
-    snapshot: &DashboardSnapshot,
-    state: &UiState,
-    palette: Palette,
-    cache: &mut MetricDetailLinesCache,
-) {
-    let series = selected_metric_series(snapshot, state.selected_metric);
-    let Some(selected) = series.last().cloned() else {
-        cache.key = None;
-        cache.lines = vec![Line::from(style::muted(
-            "No metric series selected.",
-            palette,
-        ))];
-        return;
-    };
-    let next_key = MetricDetailLinesKey {
-        selected,
-        series: series.clone(),
-    };
-    if cache.key.as_ref() != Some(&next_key) {
-        cache.lines = build_metric_detail_lines(&series, palette);
-        cache.key = Some(next_key);
-    }
-}
-
-pub(crate) fn cached_metric_detail_lines(cache: &MetricDetailLinesCache) -> &[Line<'static>] {
-    &cache.lines
-}
-
-#[cfg(test)]
-#[allow(dead_code)]
 pub(crate) fn llm_detail_lines(
     snapshot: &DashboardSnapshot,
     state: &UiState,
@@ -203,36 +138,6 @@ pub(crate) fn llm_detail_lines(
         .get(state.selected_llm)
         .map(|item| build_llm_detail_lines(item, state, palette))
         .unwrap_or_else(|| vec![Line::raw("No LLM spans yet.")])
-}
-
-pub(crate) fn sync_llm_detail_lines_cache(
-    snapshot: &DashboardSnapshot,
-    state: &UiState,
-    palette: Palette,
-    cache: &mut LlmDetailLinesCache,
-) {
-    let Some(item) = snapshot.llm.get(state.selected_llm) else {
-        cache.key = None;
-        cache.lines = vec![Line::raw("No LLM spans yet.")];
-        return;
-    };
-
-    let next_key = LlmDetailLinesKey {
-        item: item.clone(),
-        timeline: snapshot.selected_llm_timeline.clone(),
-        expand_prompt: state.llm_expand_prompt,
-        expand_output: state.llm_expand_output,
-    };
-
-    // Rebuild LLM detail lines on each sync instead of relying on the cache key.
-    // The selected row can change while the timeline refresh is still catching up,
-    // and a stale cached block is more noticeable here than the rebuild cost.
-    cache.lines = build_llm_detail_lines(item, state, palette);
-    cache.key = Some(next_key);
-}
-
-pub(crate) fn cached_llm_detail_lines(cache: &LlmDetailLinesCache) -> &[Line<'static>] {
-    &cache.lines
 }
 
 pub(crate) fn llm_timeline_panel_lines(
@@ -677,21 +582,7 @@ fn format_json_value(value: &serde_json::Value) -> Vec<String> {
         .unwrap_or_else(|_| vec![value.to_string()])
 }
 
-pub(crate) fn wrapped_line_count(lines: &[Line<'static>], viewport_width: usize) -> usize {
-    if viewport_width == 0 {
-        return lines.len();
-    }
-
-    lines
-        .iter()
-        .map(|line| {
-            let width = line.to_string().chars().count();
-            width.div_ceil(viewport_width).max(1)
-        })
-        .sum()
-}
-
-fn build_metric_detail_lines(series: &[MetricSummary], palette: Palette) -> Vec<Line<'static>> {
+fn build_metric_detail_lines(series: &[&MetricSummary], palette: Palette) -> Vec<Line<'static>> {
     let (Some(first), Some(latest)) = (series.first(), series.last()) else {
         return vec![Line::from(style::muted(
             "No metric series selected.",
