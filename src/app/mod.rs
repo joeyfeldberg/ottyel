@@ -235,6 +235,8 @@ async fn terminal_loop(
     let (trace_page_tx, mut trace_page_rx) = mpsc::unbounded_channel();
     let (llm_refresh_tx, mut llm_refresh_rx) = mpsc::unbounded_channel();
     let (comparison_tx, mut comparison_rx) = mpsc::unbounded_channel();
+    let (run_tx, mut run_rx) = mpsc::unbounded_channel();
+    let mut run_pending = false;
     let mut comparison_pending = false;
     let mut refresh_comparison = false;
     let mut refresh_in_flight = false;
@@ -295,7 +297,31 @@ async fn terminal_loop(
                 let _ = tx.send((request, result));
             });
         }
+        if !run_pending
+            && let Some(view) = &state.run
+            && view.result.is_none()
+        {
+            run_pending = true;
+            let tx = run_tx.clone();
+            let query = query.clone();
+            let mut request = view.clone();
+            let pin = state.run_pin.clone();
+            task::spawn_blocking(move || {
+                request.fetch(&query, pin);
+                let _ = tx.send(request);
+            });
+        }
         tokio::select! {
+            Some(result) = run_rx.recv() => {
+                run_pending = false;
+                if let Some(view) = &mut state.run
+                    && view.trace == result.trace && view.pair == result.pair {
+                    let help = view.help;
+                    *view = result;
+                    view.help = help;
+                    needs_redraw = true;
+                }
+            }
             Some((request, result)) = comparison_rx.recv() => {
                 comparison_pending = false;
                 if let Some(view) = &mut state.comparison && view.request == request {
@@ -557,20 +583,23 @@ fn focus_span(state: &mut UiState, snapshot: &DashboardSnapshot, id: &str) {
     }
 }
 
-fn selected_llm_span_id(snapshot: &DashboardSnapshot, state: &UiState) -> Option<String> {
+fn selected_llm_span_id(snapshot: &DashboardSnapshot, state: &UiState) -> Option<(String, String)> {
     snapshot
         .llm
         .get(state.selected_llm)
-        .map(|item| item.span_id.clone())
+        .map(|item| (item.trace_id.clone(), item.span_id.clone()))
 }
 
 fn restore_selected_llm_span(
     snapshot: &DashboardSnapshot,
     state: &mut UiState,
-    selected_span_id: Option<String>,
+    selected_span_id: Option<(String, String)>,
 ) {
-    if let Some(span_id) = selected_span_id
-        && let Some(index) = snapshot.llm.iter().position(|item| item.span_id == span_id)
+    if let Some((trace_id, span_id)) = selected_span_id
+        && let Some(index) = snapshot
+            .llm
+            .iter()
+            .position(|item| item.trace_id == trace_id && item.span_id == span_id)
     {
         state.selected_llm = index;
     } else {
@@ -616,28 +645,11 @@ fn sort_llm_rows(state: &mut UiState, snapshot: &mut DashboardSnapshot) {
         return;
     }
 
-    let selected_span_id = snapshot
-        .llm
-        .get(state.selected_llm)
-        .map(|item| item.span_id.clone());
-
+    let selected = selected_llm_span_id(snapshot, state);
     snapshot
         .llm
         .sort_by(|left, right| compare_llm_summary(left, right, state.llm_sort_mode));
-
-    if let Some(selected_span_id) = selected_span_id {
-        if let Some(index) = snapshot
-            .llm
-            .iter()
-            .position(|item| item.span_id == selected_span_id)
-        {
-            state.selected_llm = index;
-        } else {
-            state.selected_llm = state.selected_llm.min(snapshot.llm.len().saturating_sub(1));
-        }
-    } else {
-        state.selected_llm = state.selected_llm.min(snapshot.llm.len().saturating_sub(1));
-    }
+    restore_selected_llm_span(snapshot, state, selected);
 }
 
 fn compare_llm_summary(

@@ -8,6 +8,7 @@ pub(crate) mod geometry;
 mod metrics;
 mod overview;
 mod panes;
+pub(crate) mod run;
 mod state;
 pub(crate) mod style;
 mod traces;
@@ -64,6 +65,11 @@ pub fn render(
     let [header, body, footer] = geometry::root_sections(root);
     chrome::render_header(frame, header, snapshot, state, palette);
 
+    if state.run.is_some() {
+        run::render(frame, body, state, palette);
+        chrome::render_footer(frame, footer, state, palette);
+        return;
+    }
     match Tab::ALL[state.active_tab] {
         Tab::Overview => overview::render(frame, body, snapshot, &state.findings, palette),
         Tab::Traces => traces::render(

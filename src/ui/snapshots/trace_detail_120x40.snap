@@ -37,4 +37,4 @@
 │ Attributes                                                                                                           │
 │ error.type        payment_declined                                                                                   │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
-  SPAN   j/k scroll  h tree  L logs  esc back  ? help                                                                   
+  SPAN   j/k scroll  h tree  L logs  R agent run  esc back  ? help                                                      

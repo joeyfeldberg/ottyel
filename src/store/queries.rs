@@ -313,9 +313,38 @@ impl Store {
     }
 
     pub fn trace_detail(&self, trace_id: &str) -> Result<Vec<SpanDetail>> {
-        let events_by_span = self.span_events_by_trace(trace_id)?;
-        let links_by_span = self.span_links_by_trace(trace_id)?;
+        Self::read_trace(&self.reader(), trace_id)
+    }
+
+    pub(crate) fn agent_run(&self, trace_id: &str) -> Result<crate::domain::run::Run> {
+        // Visit each relation once, even when many calls share a session.
+        // UNION also breaks cycles between a session, a tool and its caller.
         let conn = self.reader();
+        let tx = conn.unchecked_transaction()?;
+        let mut connected = tx.prepare(
+            "WITH RECURSIVE connected(kind, id) AS (
+                SELECT 'trace', ?1
+                UNION
+                SELECT 'key', relation FROM connected JOIN run_keys ON trace_id=id WHERE kind='trace'
+                UNION
+                SELECT 'trace', trace_id FROM connected JOIN run_keys ON relation=id WHERE kind='key'
+            ) SELECT id FROM connected WHERE kind='trace'"
+        )?;
+        let traces = connected
+            .query_map([trace_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(connected);
+        let mut spans = Vec::new();
+        for trace in &traces {
+            spans.extend(Self::read_trace(&tx, trace)?);
+        }
+        tx.commit()?;
+        Ok(crate::domain::run::project(spans))
+    }
+
+    fn read_trace(conn: &rusqlite::Connection, trace_id: &str) -> Result<Vec<SpanDetail>> {
+        let events_by_span = Self::span_events_by_trace(conn, trace_id)?;
+        let links_by_span = Self::span_links_by_trace(conn, trace_id)?;
         let mut stmt = conn.prepare(
             r#"
             SELECT
@@ -943,10 +972,9 @@ impl Store {
     }
 
     fn span_events_by_trace(
-        &self,
+        conn: &rusqlite::Connection,
         trace_id: &str,
     ) -> Result<HashMap<String, Vec<SpanEventDetail>>> {
-        let conn = self.reader();
         let mut stmt = conn.prepare(
             r#"
             SELECT span_id, name, timestamp_unix_nano, attributes_json
@@ -976,8 +1004,10 @@ impl Store {
         Ok(by_span)
     }
 
-    fn span_links_by_trace(&self, trace_id: &str) -> Result<HashMap<String, Vec<SpanLinkDetail>>> {
-        let conn = self.reader();
+    fn span_links_by_trace(
+        conn: &rusqlite::Connection,
+        trace_id: &str,
+    ) -> Result<HashMap<String, Vec<SpanLinkDetail>>> {
         let mut stmt = conn.prepare(
             r#"
             SELECT span_id, linked_trace_id, linked_span_id, trace_state, attributes_json
@@ -1016,7 +1046,7 @@ impl Store {
                 SELECT span_id
                 FROM spans
                 WHERE trace_id = ?1 AND span_id = ?2
-                UNION ALL
+                UNION
                 SELECT spans.span_id
                 FROM spans
                 INNER JOIN subtree ON spans.parent_span_id = subtree.span_id

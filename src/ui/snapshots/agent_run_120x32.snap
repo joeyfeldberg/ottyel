@@ -1,0 +1,32 @@
+ ◆ ottyel   1 Overview  2 Traces  3 Logs  4 Metrics  5 LLM                                     t 24h   s all services   
+╭ Agent run · read only ───────────────────────────────────────────────────────────────────────────────────────────────╮
+│ 5 steps · 1 model call · 1 trace · 1.29s elapsed (derived)                                                           │
+│ Tokens 1008 · Reported cost 0.004200 USD                                                                             │
+│ A trace-A  B trace-B                                                                                                 │
+│ Δ 1/1 version · A #3 v1 → B #4 v2 · ←/→ inspect                                                                      │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭ ▸ B · Execution · 4/5 ─────────────────────────────╮╭ Step · J/K scroll ─────────────────────────────────────────────╮
+│   1     0ms Agent Checkout request                 ││ Model · gpt-4.1-mini                                           │
+│   2  30.0ms Retrieval Authenticate customer        ││ Operation    checkout-api · Prompt: Recommend Add-ons          │
+│   3 210.0ms Tool FAIL Reserve inventory            ││ Status       STATUS_CODE_OK · 500.0ms                          │
+│   4 680.0ms Model gpt-4.1-mini                     ││ Prompt       offers · version 2                                │
+│   5   1.21s Tool FAIL Charge payment               ││ Requested    gpt-4.1-mini                                      │
+│                                                    ││ Response     unavailable                                       │
+│                                                    ││ Tokens       920 in · 88 out · 1008 total                      │
+│                                                    ││ Cache read   unavailable                                       │
+│                                                    ││ Cache write  unavailable                                       │
+│                                                    ││ Reasoning    unavailable                                       │
+│                                                    ││ TTFT         unavailable                                       │
+│                                                    ││ Streaming    unavailable                                       │
+│                                                    ││ Cost         0.0042 USD (reported)                             │
+│                                                    ││ Input                                                          │
+│                                                    ││ system       You are a sales assistant                         │
+│                                                    ││ user         Recommend an add-on                               │
+│                                                    ││ Output                                                         │
+│                                                    ││ unavailable                                                    │
+│                                                    ││ Trace        019e2d0a6fb7e5337b121ed7562519cb                  │
+│                                                    ││ Span         llm                                               │
+│                                                    ││                                                                │
+│                                                    ││                                                                │
+╰────────────────────────────────────────────────────╯╰────────────────────────────────────────────────────────────────╯
+ j/k step  n issue  Enter bodies  b pin  d change  ? help  Esc back                                                     

@@ -342,6 +342,11 @@ pub(crate) fn render_llm(
         "Calls",
         &[
             format!("{} calls", snapshot.llm.len()),
+            if state.run_pin.is_some() {
+                "Enter compare runs".into()
+            } else {
+                "Enter run".into()
+            },
             format!("sort {}", state.llm_sort_mode.label()),
         ],
         state.llm_focus == LlmFocus::Feed,
@@ -382,7 +387,7 @@ pub(crate) fn render_llm(
             frame,
             left[2],
             "No LLM calls yet",
-            "Spans with GenAI, OpenInference, or OpenLLMetry attributes such as llm.model_name appear here.",
+            "Model inference spans appear here. Press 2 and R on a trace to inspect runs without a model call.",
             palette,
         );
     }
@@ -496,7 +501,7 @@ fn llm_session_panel(snapshot: &DashboardSnapshot, palette: Palette) -> Table<'s
         ])
         .style(style::header_row(palette)),
     )
-    .block(style::panel("Sessions", false, palette))
+    .block(style::panel("Sessions · latest 256 calls", false, palette))
 }
 
 /// Eight columns when every time is today, otherwise room for the date.

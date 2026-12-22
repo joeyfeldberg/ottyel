@@ -4,6 +4,8 @@ use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) mod run;
+
 pub type AttributeMap = BTreeMap<String, Value>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -318,11 +320,32 @@ pub fn extract_service_name(resource_attrs: &AttributeMap) -> String {
         .to_string()
 }
 
+const SESSION_KEYS: &[&str] = &[
+    "session.id",
+    "llm.session_id",
+    "llm.session.id",
+    "gen_ai.session.id",
+    "openinference.session.id",
+];
+
+const CONVERSATION_KEYS: &[&str] = &[
+    "conversation.id",
+    "thread.id",
+    "llm.conversation_id",
+    "llm.conversation.id",
+    "gen_ai.conversation.id",
+    "gen_ai.thread.id",
+    "openinference.conversation.id",
+];
+
 pub fn extract_llm_attributes(
     attrs: &AttributeMap,
     status_code: Option<&str>,
     duration_ms: Option<f64>,
 ) -> Option<LlmAttributes> {
+    if run::classify(attrs) != Some(run::Kind::Model) {
+        return None;
+    }
     let provider = first_string(
         attrs,
         &[
@@ -350,28 +373,8 @@ pub fn extract_llm_attributes(
         ],
     );
     let span_kind = first_string(attrs, &["openinference.span.kind", "llm.span.kind"]);
-    let session_id = first_string(
-        attrs,
-        &[
-            "session.id",
-            "llm.session_id",
-            "llm.session.id",
-            "gen_ai.session.id",
-            "openinference.session.id",
-        ],
-    );
-    let conversation_id = first_string(
-        attrs,
-        &[
-            "conversation.id",
-            "thread.id",
-            "llm.conversation_id",
-            "llm.conversation.id",
-            "gen_ai.conversation.id",
-            "gen_ai.thread.id",
-            "openinference.conversation.id",
-        ],
-    );
+    let session_id = first_string(attrs, SESSION_KEYS);
+    let conversation_id = first_string(attrs, CONVERSATION_KEYS);
     let prompt_preview = first_string(
         attrs,
         &[
@@ -394,7 +397,6 @@ pub fn extract_llm_attributes(
     )
     .or_else(|| message_preview(attrs, &["gen_ai.output.messages"]));
     let tool_name = first_string(attrs, &["tool.name", "llm.tool.name"])
-        .or_else(|| first_tool_name(attrs, &["gen_ai.tool.definitions"]))
         .or_else(|| first_tool_name(attrs, &["gen_ai.input.messages", "gen_ai.output.messages"]));
     let tool_args = first_string(attrs, &["tool.arguments", "llm.tool.arguments"])
         .or_else(|| first_tool_args(attrs, &["gen_ai.input.messages", "gen_ai.output.messages"]));
@@ -423,7 +425,7 @@ pub fn extract_llm_attributes(
         ],
     )
     .or_else(|| match (input_tokens, output_tokens) {
-        (Some(input), Some(output)) => Some(input + output),
+        (Some(input), Some(output)) => input.checked_add(output),
         _ => None,
     });
     let cost = first_f64(
@@ -455,7 +457,7 @@ pub fn extract_llm_attributes(
         status: status_code.map(ToString::to_string),
     };
 
-    llm.is_present().then_some(llm)
+    Some(llm)
 }
 
 fn first_string(attrs: &AttributeMap, keys: &[&str]) -> Option<String> {
@@ -519,7 +521,11 @@ fn message_content_preview(value: &Value) -> Option<String> {
     match value {
         Value::String(text) if !text.is_empty() => Some(text.clone()),
         Value::Object(object) => {
-            if let Some(content) = object.get("content").and_then(content_preview) {
+            if let Some(content) = object
+                .get("content")
+                .or_else(|| object.get("parts"))
+                .and_then(content_preview)
+            {
                 return Some(content);
             }
             if let Some(input_text) = object.get("input_text").and_then(value_preview) {
@@ -638,7 +644,7 @@ pub fn project_llm_timeline(spans: &[SpanDetail], llm_span_id: &str) -> Vec<LlmT
     {
         timeline.push(LlmTimelineItem {
             kind: LlmTimelineKind::Prompt,
-            label: "input".to_string(),
+            label: "input (time inferred)".to_string(),
             detail: Some(prompt.to_string()),
             offset_ms: 0.0,
             duration_ms: None,
@@ -647,11 +653,9 @@ pub fn project_llm_timeline(spans: &[SpanDetail], llm_span_id: &str) -> Vec<LlmT
     }
 
     let descendants = llm_descendants(spans, llm_span_id);
-    let mut rendered_tool = false;
     for span in descendants {
         let tool_name = span_tool_name(span);
         let kind = if tool_name.is_some() {
-            rendered_tool = true;
             LlmTimelineKind::Tool
         } else {
             LlmTimelineKind::Step
@@ -666,20 +670,6 @@ pub fn project_llm_timeline(spans: &[SpanDetail], llm_span_id: &str) -> Vec<LlmT
         });
     }
 
-    if !rendered_tool
-        && let Some(llm) = &llm_span.llm
-        && let Some(tool_name) = llm.tool_name.as_ref().filter(|name| !name.is_empty())
-    {
-        timeline.push(LlmTimelineItem {
-            kind: LlmTimelineKind::Tool,
-            label: tool_name.clone(),
-            detail: llm.tool_args.clone(),
-            offset_ms: (llm_span.duration_ms.max(1.0) * 0.5).min(llm_span.duration_ms.max(0.0)),
-            duration_ms: None,
-            status: None,
-        });
-    }
-
     if let Some(output) = llm_span
         .llm
         .as_ref()
@@ -688,7 +678,7 @@ pub fn project_llm_timeline(spans: &[SpanDetail], llm_span_id: &str) -> Vec<LlmT
     {
         timeline.push(LlmTimelineItem {
             kind: LlmTimelineKind::Output,
-            label: "output".to_string(),
+            label: "output (time inferred)".to_string(),
             detail: Some(output.to_string()),
             offset_ms: llm_span.duration_ms.max(0.0),
             duration_ms: None,
@@ -708,9 +698,13 @@ pub fn project_llm_timeline(spans: &[SpanDetail], llm_span_id: &str) -> Vec<LlmT
 fn llm_descendants<'a>(spans: &'a [SpanDetail], llm_span_id: &str) -> Vec<&'a SpanDetail> {
     let mut descendants = Vec::new();
     let mut frontier = vec![llm_span_id];
+    let mut visited = std::collections::HashSet::from([llm_span_id]);
 
     while let Some(parent_id) = frontier.pop() {
         for span in spans.iter().filter(|span| span.parent_span_id == parent_id) {
+            if !visited.insert(&span.span_id) {
+                continue;
+            }
             frontier.push(span.span_id.as_str());
             descendants.push(span);
         }
@@ -729,29 +723,24 @@ fn span_offset_ms(span: &SpanDetail, llm_span: &SpanDetail) -> f64 {
 }
 
 fn span_tool_name(span: &SpanDetail) -> Option<String> {
-    span.attributes
-        .get("tool.name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            span.llm
-                .as_ref()
-                .and_then(|llm| llm.tool_name.clone())
-                .filter(|name| !name.is_empty())
-        })
-        .or_else(|| {
-            span.span_name
-                .contains("tool")
-                .then(|| span.span_name.clone())
-        })
+    (run::classify(&span.attributes) == Some(run::Kind::Tool)).then(|| {
+        first_string(
+            &span.attributes,
+            &["tool.name", "gen_ai.tool.name", "llm.tool.name"],
+        )
+        .unwrap_or_else(|| span.span_name.clone())
+    })
 }
 
 fn span_tool_detail(span: &SpanDetail) -> Option<String> {
-    span.attributes
-        .get("tool.arguments")
-        .and_then(value_preview)
-        .or_else(|| span.llm.as_ref().and_then(|llm| llm.tool_args.clone()))
+    first_json_preview(
+        &span.attributes,
+        &[
+            "gen_ai.tool.call.arguments",
+            "tool.arguments",
+            "llm.tool.arguments",
+        ],
+    )
 }
 
 mod hex {
@@ -985,6 +974,9 @@ mod tests {
             },
         ];
 
+        // A request for a tool is not evidence of an execution.
+        let no_execution = project_llm_timeline(&spans[..1], "llm");
+        assert_eq!(no_execution.len(), 2);
         let timeline = project_llm_timeline(&spans, "llm");
 
         assert_eq!(timeline.len(), 3);

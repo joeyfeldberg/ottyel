@@ -9,7 +9,8 @@ use opentelemetry_proto::tonic::{
 use rusqlite::{Connection, params};
 
 use crate::domain::{
-    LlmAttributes, attributes_to_map, extract_llm_attributes, extract_service_name,
+    AttributeMap, LlmAttributes, attributes_to_map, extract_llm_attributes, extract_service_name,
+    run,
 };
 
 use super::{
@@ -62,7 +63,7 @@ impl Store {
             for scope_spans in resource_spans.scope_spans {
                 for span in scope_spans.spans {
                     inserted += 1;
-                    let attrs = attributes_to_map(&span.attributes);
+                    let mut attrs = attributes_to_map(&span.attributes);
                     let attributes_json = serde_json::to_string(&attrs)?;
                     let trace_id = hex_bytes(&span.trace_id);
                     let span_id = hex_bytes(&span.span_id);
@@ -72,6 +73,9 @@ impl Store {
                     let duration_ms = (span.end_time_unix_nano as f64
                         - span.start_time_unix_nano as f64)
                         / 1_000_000.0;
+                    for event in span.events.iter().filter(|e| e.name == run::DETAIL_EVENT) {
+                        run::add_details(&mut attrs, attributes_to_map(&event.attributes));
+                    }
                     let llm = extract_llm_attributes(
                         &attrs,
                         Some(status_code.as_str()),
@@ -166,9 +170,12 @@ impl Store {
                         )?;
                     }
 
-                    if let Some(llm) = llm {
-                        Self::insert_llm_row(conn, &trace_id, &span_id, &service_name, &llm)?;
-                    }
+                    conn.execute(
+                        "DELETE FROM run_keys WHERE trace_id=?1 AND span_id=?2",
+                        params![trace_id, span_id],
+                    )?;
+                    Self::insert_run_keys(conn, &trace_id, &span_id, &attrs)?;
+                    Self::replace_llm_row(conn, &trace_id, &span_id, &service_name, llm.as_ref())?;
                 }
             }
         }
@@ -291,13 +298,35 @@ impl Store {
         Ok(inserted)
     }
 
-    fn insert_llm_row(
+    pub(super) fn insert_run_keys(
+        conn: &Connection,
+        trace: &str,
+        span: &str,
+        attrs: &AttributeMap,
+    ) -> Result<()> {
+        for key in run::relationships(attrs) {
+            conn.execute(
+                "INSERT INTO run_keys VALUES (?1,?2,?3)",
+                params![trace, span, key],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn replace_llm_row(
         conn: &Connection,
         trace_id: &str,
         span_id: &str,
         service_name: &str,
-        llm: &LlmAttributes,
+        llm: Option<&LlmAttributes>,
     ) -> Result<()> {
+        let Some(llm) = llm else {
+            conn.execute(
+                "DELETE FROM llm_spans WHERE trace_id=?1 AND span_id=?2",
+                params![trace_id, span_id],
+            )?;
+            return Ok(());
+        };
         conn.execute(
             r#"
             INSERT INTO llm_spans (

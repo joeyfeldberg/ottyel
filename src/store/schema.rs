@@ -2,13 +2,14 @@ mod backup;
 mod v1;
 mod v2;
 mod v3;
+mod v4;
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, TransactionBehavior};
 
-pub(super) const LATEST_SCHEMA_VERSION: i64 = 3;
+pub(super) const LATEST_SCHEMA_VERSION: i64 = 4;
 
 #[derive(Debug)]
 pub(super) struct Migration {
@@ -16,15 +17,17 @@ pub(super) struct Migration {
     to_version: i64,
     name: &'static str,
     sql: &'static str,
+    backfill: Option<fn(&Connection) -> Result<()>>,
     validate: fn(&Connection) -> Result<()>,
 }
 
-pub(super) const MIGRATIONS: [Migration; 3] = [
+pub(super) const MIGRATIONS: [Migration; 4] = [
     Migration {
         from_version: 0,
         to_version: 1,
         name: "create v1 telemetry schema",
         sql: v1::DDL,
+        backfill: None,
         validate: v1::validate_strict,
     },
     Migration {
@@ -32,6 +35,7 @@ pub(super) const MIGRATIONS: [Migration; 3] = [
         to_version: 2,
         name: "add retention time indexes",
         sql: v2::DDL,
+        backfill: None,
         validate: v2::validate_strict,
     },
     Migration {
@@ -39,7 +43,16 @@ pub(super) const MIGRATIONS: [Migration; 3] = [
         to_version: 3,
         name: "key spans and projections by trace and span",
         sql: v3::DDL,
+        backfill: None,
         validate: v3::validate_strict,
+    },
+    Migration {
+        from_version: 3,
+        to_version: 4,
+        name: "index AI run relationships and isolate model inference",
+        sql: v4::DDL,
+        backfill: Some(v4::backfill),
+        validate: v4::validate_strict,
     },
 ];
 
@@ -60,6 +73,7 @@ fn initialize_with_backup(conn: &mut Connection, backup: Backup) -> Result<()> {
             .context("unversioned database is incompatible with v1 schema")?,
         1 => v1::validate_strict(conn).context("version 1 database has an incompatible schema")?,
         2 => v2::validate_strict(conn).context("version 2 database has an incompatible schema")?,
+        3 => v3::validate_strict(conn).context("version 3 database has an incompatible schema")?,
         _ => {}
     }
 
@@ -80,7 +94,7 @@ fn initialize_with_backup(conn: &mut Connection, backup: Backup) -> Result<()> {
             None => "schema migration failed and was rolled back".to_string(),
         })?;
     } else {
-        v3::validate_strict(conn).context("version 3 database has an incompatible schema")?;
+        v4::validate_strict(conn).context("version 4 database has an incompatible schema")?;
     }
 
     configure_connection(conn)
@@ -102,8 +116,9 @@ pub(super) fn validate_read_only(conn: &Connection) -> Result<()> {
         1 => v1::validate_strict(conn).context("version 1 database has an incompatible schema"),
         2 => v2::validate_strict(conn).context("version 2 database has an incompatible schema"),
         LATEST_SCHEMA_VERSION => {
-            v3::validate_strict(conn).context("version 3 database has an incompatible schema")
+            v4::validate_strict(conn).context("version 4 database has an incompatible schema")
         }
+        3 => v3::validate_strict(conn).context("version 3 database has an incompatible schema"),
         _ => bail!(
             "database schema version {version} requires migration to version {LATEST_SCHEMA_VERSION} and cannot be opened read-only"
         ),
@@ -169,6 +184,10 @@ pub(super) fn apply_migration(conn: &mut Connection, migration: &Migration) -> R
     transaction
         .execute_batch(migration.sql)
         .with_context(|| format!("migration {} DDL failed", migration.name))?;
+    if let Some(backfill) = migration.backfill {
+        backfill(&transaction)
+            .with_context(|| format!("migration {} backfill failed", migration.name))?;
+    }
     transaction
         .pragma_update(None, "user_version", migration.to_version)
         .with_context(|| format!("migration {} could not set schema version", migration.name))?;
